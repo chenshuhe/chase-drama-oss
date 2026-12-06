@@ -1,0 +1,351 @@
+# -*- coding: utf-8 -*-
+"""TMDB 元数据补全：通过代理查 TMDB，把标题/简介/年份/类型/海报/背景图直接写入 Emby。
+
+不依赖 Emby 的 TMDB 插件（当前 4.9.0.38 无兼容版本），改用 Emby REST API 直接设置字段并上传图片。
+"""
+import json
+import os
+import re
+import urllib.parse
+import time
+import urllib.request
+
+TMDB_KEY = os.environ.get("TMDB_API_KEY", "")
+TMDB_PROXY = os.environ.get("TMDB_PROXY", "").strip()
+LANG = "zh-CN"
+
+_opener = None
+
+
+def _op():
+    global _opener
+    if _opener is None:
+        if TMDB_PROXY:
+            handler = urllib.request.ProxyHandler({"http": TMDB_PROXY, "https": TMDB_PROXY})
+            _opener = urllib.request.build_opener(handler)
+        else:
+            _opener = urllib.request.build_opener()
+    return _opener
+
+
+def _get(url, timeout=25, tries=3):
+    """带重试的 JSON GET：TMDB 走代理偶发 SSL EOF / 连接被重置。"""
+    last = None
+    for i in range(tries):
+        req = urllib.request.Request(url, headers={"User-Agent": "chase-drama/1.0"})
+        try:
+            with _op().open(req, timeout=timeout) as r:
+                return json.load(r)
+        except Exception as exc:
+            last = exc
+            if i + 1 < tries:
+                time.sleep(1.5 * (i + 1))
+    raise last
+
+
+def tmdb(path, **params):
+    if not TMDB_KEY:
+        return {}
+    params["api_key"] = TMDB_KEY
+    params.setdefault("language", LANG)
+    q = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    return _get(f"https://api.themoviedb.org/3{path}?{q}")
+
+
+def image_bytes(path, size="w780", tries=3):
+    if not path:
+        return None
+    url = f"https://image.tmdb.org/t/p/{size}{path}"
+    last = None
+    for i in range(tries):
+        req = urllib.request.Request(url, headers={"User-Agent": "chase-drama/1.0"})
+        try:
+            with _op().open(req, timeout=40) as r:
+                return r.read()
+        except Exception as exc:
+            last = exc
+            if i + 1 < tries:
+                time.sleep(1.5 * (i + 1))
+    raise last
+
+
+_YEAR_RE = re.compile(r"[(（]\s*(19|20)\d{2}\s*[)）]")
+
+
+def strip_decor(name):
+    """去掉排序前缀（单个字母/字母+空格）、年份括号，得到用于搜索的名字。"""
+    n = (name or "").strip()
+    n = re.sub(r"^\s*[【\[（(][^】\]）)]*[】\]）)]\s*", "", n)      # 【综艺】现在就出发
+    n = re.sub(r"(?<![A-Za-z0-9])(?:4K|8K|1080P?|2160P?|720P|60FPS|50FPS|10bit|HDR10\+?|HDR|SDR|杜比视界)(?![A-Za-z0-9])",
+               "", n, flags=re.I)                              # 4K 10bit 60FPS（支持紧贴中文：宠物坟场4K）
+    n = re.sub(r"更\s*\d+\s*期.*$", "", n)                      # …更1128期
+    n = re.sub(r"^[A-Za-z][\s\u3000]+", "", n)                 # X 现在就出发
+    n = re.sub(r"^[A-Za-z](?=[\u3400-\u9fff])", "", n)          # M萌探奇遇记
+    n = re.sub(r"^\d{1,2}[\s\u3000]+(?=[\u3400-\u9fff])", "", n)  # 1 100万个约定
+    n = _YEAR_RE.sub("", n)
+    # ---- 片名清洗增强：防屏蔽分隔符、书名号、后缀杂物、拼音混写
+    n = re.sub(r"^\s*(?:No\.?|no\.?|NO\.?)\s*\d+\s*[｜|丨]\s*", "", n)  # No.12｜猛鬼街1
+    n = re.sub(r"^\s*(?:No\.?|no\.?)\s*\d+\s*", "", n)                     # No.12猛鬼街1
+    n = re.sub(r"(?<=[\u3400-\u9fff])1$", "", n)                             # 黑暗侵袭1 -> 黑暗侵袭
+    n = re.sub(r"[《》「」『』]", "", n)
+    n = re.sub(r"[丨｜|/]", "", n)
+    n = re.sub(r"[·•・]", "", n)
+    n = re.sub(r"[（(][^）)]*[）)]", "", n)          # 去掉（台粤英）（修复版）等括号备注
+    for w in ("原盘", "正式版", "正式", "高清", "蓝光", "双语", "国粤英", "台粤英", "国语", "粤语",
+              "台配", "中字", "中英", "简繁", "未删减", "加长版", "加长", "完整版", "修复版",
+              "重制版", "导演剪辑版", "特价版", "DVD", "HDTV", "WEB", "普通话版", "普通话", "国语版", "台语版"):
+        n = n.replace(w, "")
+    n = re.sub(r"([\u4e00-\u9fff])(?:19|20)\d{2}(?:版|年|正式)?", r"\1", n)   # 崛起2023正式
+    n = re.sub(r"(?<=[\u4e00-\u9fff])[A-Za-z]+(?=[\u4e00-\u9fff])", "", n)  # 藏海hua暗chao
+    n = re.sub(r"\s*(?:中国|美国|日本|韩国|俄罗斯|英国|法国|德国|印度|泰国)\s*$", "", n)
+    n = re.sub(r"\s+", " ", n).strip()
+    return n
+
+
+def year_of(name):
+    m = re.search(r"[(（]\s*((?:19|20)\d{2})\s*[)）]", name or "")
+    return int(m.group(1)) if m else None
+
+
+def _norm(s):
+    return re.sub(r"[\s\-_·:：!！?？.,，。'\"“”()（）\[\]【】]", "", (s or "").lower())
+
+
+_SEASON_SUFFIX_RE = re.compile(r"[\s\u3000]*(?:第\s*[0-9一二三四五六七八九十]+\s*季|Season\s*\d+|S\d{1,2})$", re.I)
+
+
+def search_candidates(name):
+    base = strip_decor(name)
+    out = []
+    for c in (base, _SEASON_SUFFIX_RE.sub("", base), re.sub(r"\s*\d+$", "", base)):
+        c = (c or "").strip()
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+def search_series(name, year=None, kind="tv"):
+    """返回最匹配的 TMDB 条目 dict 或 None。"""
+    for query in search_candidates(name):
+        hit = _search_one(query, year, kind)
+        if hit:
+            return hit
+    return None
+
+
+def _search_one(query, year=None, kind="tv"):
+    if not query:
+        return None
+    try:
+        res = tmdb(f"/search/{kind}", query=query)
+    except Exception:
+        return None
+    results = res.get("results") or []
+    if not results:
+        return None
+    want = _norm(query)
+
+    def score(it):
+        s = 0.0
+        n = _norm(it.get("name") or it.get("title") or "")
+        if n == want:
+            s += 100
+        elif want and (want in n or n in want):
+            s += 60
+        if year:
+            d = (it.get("first_air_date") or it.get("release_date") or "")[:4]
+            if d.isdigit():
+                s += max(0, 30 - abs(int(d) - year) * 6)
+        s += min(float(it.get("popularity") or 0) / 50.0, 10)
+        if (it.get("original_language") or "") in ("zh", "cn"):
+            s += 5
+        return s
+
+    results.sort(key=score, reverse=True)
+    best = results[0]
+    if score(best) < 20:
+        return None
+    return best
+
+
+def tv_full(tv_id):
+    return tmdb(f"/tv/{tv_id}", append_to_response="credits,external_ids")
+
+
+def season_full(tv_id, season):
+    return tmdb(f"/tv/{tv_id}/season/{int(season)}")
+
+
+def poster_and_fanart(d):
+    poster = image_bytes(d.get("poster_path"), "w780")
+    fanart = image_bytes(d.get("backdrop_path"), "w1280")
+    return poster, fanart
+
+
+# ------------------------------------------------------------------ Emby
+class EmbyMeta:
+    """直接通过 Emby REST API 写元数据/图片（不依赖插件）。"""
+
+    def __init__(self, base="http://localhost:6908", token=None, uid=None):
+        self.base = base.rstrip("/")
+        self.token = token
+        self.uid = uid
+
+    # ---- 底层 HTTP（支持二进制上传）
+    def raw(self, path, method="GET", data=None, content_type="application/json", timeout=60):
+        body = None
+        if data is not None:
+            body = data if isinstance(data, (bytes, bytearray)) else json.dumps(data).encode()
+        req = urllib.request.Request(self.base + path, data=body, method=method)
+        req.add_header("X-Emby-Token", self.token or "")
+        req.add_header("Content-Type", content_type)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read() or b""
+        except Exception:
+            return 0, b""
+
+    def get_json(self, path, timeout=60):
+        st, body = self.raw(path, timeout=timeout)
+        try:
+            return json.loads(body) if st == 200 else None
+        except Exception:
+            return None
+
+    def item(self, item_id):
+        return self.get_json(f"/emby/Items/{item_id}")
+
+    def update_item(self, item_id, fields):
+        st, _ = self.raw(f"/emby/Items/{item_id}", "POST", fields)
+        return st in (200, 204)
+
+    def merge_item(self, item_id, patch):
+        """取回完整 DTO 后合并字段再回写（Emby 不接受局部字段）。"""
+        cur = {}
+        if self.uid:
+            cur = self.get_json(f"/emby/Users/{self.uid}/Items/{item_id}") or {}
+        cur.update(patch)
+        cur["Id"] = item_id
+        return self.update_item(item_id, cur)
+
+    def upload_image(self, item_id, kind, data, content_type="image/png"):
+        # Emby 的图片接口要求 body 是 base64 文本（直接发二进制会报 invalid Base-64）
+        if isinstance(data, (bytes, bytearray)):
+            data = __import__("base64").b64encode(bytes(data))
+        st, _ = self.raw(f"/emby/Items/{item_id}/Images/{kind}", "POST", data, content_type, timeout=90)
+        return st in (200, 204)
+
+    def episodes(self, series_id):
+        d = self.get_json(f"/emby/Items?ParentId={series_id}&IncludeItemTypes=Episode"
+                          f"&Recursive=true&Fields=Path,ParentIndexNumber,IndexNumber&Limit=5000")
+        return (d or {}).get("Items") or []
+
+
+def apply_series_metadata(em, series_id, tv, poster=None, fanart=None):
+    """写剧集级字段 + 海报/背景图，返回是否成功。"""
+    fields = {
+        "Name": tv.get("name") or tv.get("original_name"),
+        "OriginalTitle": tv.get("original_name") or tv.get("name"),
+        "Overview": tv.get("overview") or "",
+        "ProductionYear": int((tv.get("first_air_date") or "0")[:4] or 0) or None,
+        "Genres": [g.get("name") for g in (tv.get("genres") or []) if g.get("name")],
+        "CommunityRating": tv.get("vote_average"),
+        "OfficialRating": tv.get("official_rating") or None,
+        "Taglines": [t.get("name") for t in (tv.get("taglines") or []) if t.get("name")][:1],
+        "ProviderIds": {"Tmdb": str(tv.get("id"))},
+        "PremiereDate": tv.get("first_air_date") or None,
+        "Studios": [{"Name": s.get("name")} for s in (tv.get("production_companies") or [])[:3] if s.get("name")],
+        "Tags": [k.get("name") for k in (tv.get("keywords", {}).get("results") or [])[:10]] if isinstance(tv.get("keywords"), dict) else None,
+    }
+    fields = {k: v for k, v in fields.items() if v not in (None, "", [])}
+    if fields.get("Genres"):
+        fields["GenreItems"] = [{"Name": g} for g in fields["Genres"]]
+    ok = em.merge_item(series_id, fields)
+    if poster:
+        em.upload_image(series_id, "Primary", poster)
+    if fanart:
+        em.upload_image(series_id, "Backdrop", fanart)
+    return ok
+
+
+def apply_episode_metadata(em, series_id, tv_id, season, poster_fallback=None):
+    """按季拉取 TMDB 分集，写入季内每一集的标题/简介/播出日期（可选上传剧照）。"""
+    try:
+        sd = season_full(tv_id, season)
+    except Exception:
+        return 0
+    tmd = {int(e.get("episode_number") or 0): e for e in (sd.get("episodes") or [])}
+    if not tmd:
+        return 0
+    eps = [e for e in em.episodes(series_id) if int(e.get("ParentIndexNumber") or 0) == int(season)]
+    n = 0
+    for ep in eps:
+        idx = int(ep.get("IndexNumber") or 0)
+        src = tmd.get(idx)
+        if not src:
+            continue
+        if em.uid:
+            # Emby 的分集只能用「取回完整 DTO 再整体回写」的方式改，局部字段会 400
+            cur = em.get_json(f"/emby/Users/{em.uid}/Items/{ep['Id']}") or {}
+        else:
+            cur = {}
+        cur["Id"] = ep["Id"]
+        if src.get("name"):
+            cur["Name"] = src["name"]
+        if src.get("overview"):
+            cur["Overview"] = src["overview"]
+        if src.get("air_date"):
+            cur["PremiereDate"] = src["air_date"]
+        if src.get("vote_average"):
+            cur["CommunityRating"] = src["vote_average"]
+        if cur and em.update_item(ep["Id"], cur):
+            n += 1
+        still = src.get("still_path")
+        if still:
+            try:
+                img = image_bytes(still, "w300")
+                if img:
+                    em.upload_image(ep["Id"], "Primary", img)
+            except Exception:
+                pass
+    return n
+
+
+def enrich_series(em, series_id, name, year=None, seasons=None, with_episodes=True):
+    """完整流程：搜索 -> 详情 -> 写剧集字段/海报 -> 写分集字段。返回 dict 摘要。"""
+    hit = search_series(name, year or year_of(name))
+    if not hit:
+        return {"ok": False, "error": "TMDB 未找到"}
+    tv = tv_full(hit["id"])
+    poster, fanart = poster_and_fanart(tv)
+    ok = apply_series_metadata(em, series_id, tv, poster, fanart)
+    seasons = seasons or [(s.get("season_number") for s in (tv.get("seasons") or []))]
+    n_eps = 0
+    if with_episodes:
+        for s in seasons:
+            if not s or int(s) <= 0:
+                continue
+            try:
+                n_eps += apply_episode_metadata(em, series_id, tv["id"], s)
+            except Exception:
+                pass
+    return {"ok": ok, "tmdb_id": tv.get("id"), "name": tv.get("name"),
+            "seasons": list(seasons) if seasons else None, "episodes": n_eps}
+
+
+def movie_info(name):
+    """返回 (year, overview) ；找不到返回 (None, None)。"""
+    try:
+        hit = search_series(name, kind="movie")
+    except Exception:
+        hit = None
+    if not hit:
+        return None, None
+    year = (hit.get("release_date") or "")[:4]
+    return (int(year) if year.isdigit() else None), hit.get("overview")
+
+
+def movie_full(mid):
+    return tmdb(f"/movie/{int(mid)}", append_to_response="credits,external_ids")

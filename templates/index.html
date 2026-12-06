@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0f1216">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>追剧助手</title>
+<style>
+  :root { --bg:#0f1216; --card:#171c22; --line:#262d36; --text:#e6eaf0; --muted:#8b97a6;
+          --accent:#4f8cff; --ok:#3fb37f; --warn:#e0b34a; --err:#e05656; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+  header { display:flex; align-items:center; gap:16px; padding:14px 22px;
+           border-bottom:1px solid var(--line); background:#12171d; position:sticky; top:0; z-index:5; }
+  header h1 { font-size:17px; margin:0; font-weight:600; }
+  .badge { font-size:12px; color:var(--muted); border:1px solid var(--line);
+           padding:2px 8px; border-radius:99px; }
+  .tabs { display:flex; gap:4px; padding:10px 22px; border-bottom:1px solid var(--line); }
+  .tab { padding:7px 16px; border-radius:8px; color:var(--muted); cursor:pointer; }
+  .tab.active { background:#1d2632; color:var(--text); }
+  main { padding:18px 22px 60px; max-width:1180px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px;
+          padding:16px; margin-bottom:16px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+  input, select { background:#0e1318; border:1px solid var(--line); color:var(--text);
+                  padding:8px 11px; border-radius:8px; font-size:14px; outline:none; }
+  input:focus { border-color:var(--accent); }
+  button { background:#22304a; color:var(--text); border:1px solid #2f4468;
+           padding:8px 14px; border-radius:8px; cursor:pointer; font-size:14px; }
+  button:hover { background:#2a3b5c; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.ghost { background:transparent; }
+  button.danger { color:var(--err); border-color:#4a2a2a; background:transparent; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--line); font-size:13px; }
+  th { color:var(--muted); font-weight:500; }
+  .muted { color:var(--muted); }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .err { color:var(--err); }
+  .link { color:#6cb6ff; text-decoration:none; }
+.link:hover { text-decoration:underline; }
+.pill { font-size:12px; padding:1px 7px; border-radius:6px; background:#1d2632; }
+  .mask { position:fixed; inset:0; background:rgba(0,0,0,.55); display:flex; align-items:center; justify-content:center; z-index:60; }
+  .modal { background:#11161d; border:1px solid #2a3648; border-radius:12px; padding:18px; width:min(430px,92vw); display:flex; flex-direction:column; gap:10px; }
+  .modal h3 { margin:0 0 4px; font-size:16px; }
+  .modal label { display:flex; flex-direction:column; gap:6px; font-size:13px; color:var(--muted); }
+  .modal label.chk { flex-direction:row; align-items:center; gap:8px; }
+  .modal input[type=text], .modal input[type=number] { padding:8px 10px; }
+  .modal-acts { display:flex; justify-content:flex-end; gap:8px; margin-top:6px; }
+  .item { border-bottom:1px solid var(--line); padding:10px 0; display:flex;
+          gap:12px; align-items:flex-start; }
+  .item:last-child { border-bottom:none; }
+  .item .main { flex:1; min-width:0; }
+  .item .note { word-break:break-all; }
+  .item .meta { color:var(--muted); font-size:12px; margin-top:3px; }
+  h3 { margin:0 0 12px; font-size:15px; font-weight:600; }
+  .empty { color:var(--muted); padding:18px 0; text-align:center; }
+  .toast { position:fixed; right:20px; top:20px; background:#1f2a3a; border:1px solid #35507a;
+           padding:10px 16px; border-radius:10px; display:none; z-index:99; }
+
+  /* ---------- 手机端 ---------- */
+  @media (max-width: 720px) {
+    header { padding:10px 12px; gap:8px; flex-wrap:wrap; }
+    header h1 { font-size:15px; }
+    .tabs { padding:8px 10px; overflow-x:auto; white-space:nowrap; -webkit-overflow-scrolling:touch; }
+    .tab { padding:6px 12px; flex:0 0 auto; }
+    main { padding:12px 12px calc(56px + env(safe-area-inset-bottom)); }
+    .card { padding:12px; margin-bottom:12px; border-radius:10px; }
+    .row { gap:8px; }
+    .row > input, .row > select { flex:1 1 100% !important; width:100% !important; min-width:0 !important; }
+    button { padding:10px 14px; min-height:40px; }
+    .item { flex-wrap:wrap; }
+    .item .meta, .item .note { word-break:break-word; overflow-wrap:anywhere; }
+    /* 列表转卡片 */
+    table.m, table.m tbody, table.m tr { display:block; }
+    table.m thead { display:none; }
+    table.m tr { border:1px solid var(--line); border-radius:10px; padding:4px 10px;
+                 margin-bottom:10px; background:#141a21; }
+    table.m td { display:flex; gap:10px; align-items:flex-start; border:0; padding:6px 0; font-size:13px; }
+    table.m td::before { content:attr(data-label); color:var(--muted); flex:0 0 62px; font-size:12px; }
+    table.m td.acts { flex-wrap:wrap; justify-content:flex-end; padding-top:8px; }
+    table.m td.acts::before { display:none; }
+    table.m td > div { min-width:0; word-break:break-all; }
+    .table-wrap { overflow-x:auto; -webkit-overflow-scrolling:touch; }
+    #logRows td { font-size:12px; }
+    .toast { left:12px; right:12px; top:auto; bottom:16px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎬 追剧助手</h1>
+  <span class="badge" id="stat">加载中…</span>
+  <span class="badge" id="syncState"></span>
+</header>
+<div class="tabs">
+  <div class="tab active" data-tab="shows">追剧</div>
+  <div class="tab" data-tab="folders">影视同步</div>
+  <div class="tab" data-tab="search">搜索</div>
+  <div class="tab" data-tab="logs">日志</div>
+</div>
+<main>
+  <section id="tab-shows">
+    <div class="card">
+      <h3>添加追剧</h3>
+      <div class="row">
+        <input id="addName" placeholder="名称（Emby 里显示的名字）" style="width:240px">
+        <label class="muted" style="display:flex;align-items:center;gap:4px;white-space:nowrap">
+          <input type="checkbox" id="addAuto" onchange="toggleAuto()" style="width:auto"> 自动订阅
+        </label>
+        <input id="addUrl" placeholder="网盘分享链接（夸克/阿里/115）" style="flex:1;min-width:320px">
+        <input id="addPwd" placeholder="提取码（可选）" style="width:120px">
+        <select id="addKind"><option value="tv">剧集/综艺</option><option value="movie">电影</option></select>
+        <input id="addInterval" type="number" min="1" max="1440" value="10" title="自动同步间隔（分钟）" style="width:80px">
+        <span class="muted">分钟</span>
+        <button class="primary" onclick="addShow()">添加</button>
+      </div>
+      <div class="muted" style="margin-top:8px">
+        勾选「自动订阅」只需填名称：会去 PanSou 搜索该剧的网盘资源，取发布时间最新且能读的一个自动加入；之后链接失效会自动重新搜索换源。
+        <br>添加后会自动挂载到 Alist、生成 strm 并刷新 Emby；每部剧按自己的间隔自动同步（默认 10 分钟），新集数出现后下次同步即入库。
+      </div>
+    </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">我的追剧</h3>
+        <div class="row">
+          <button onclick="syncAll()">全部同步</button>
+          <button onclick="loadShows()">刷新</button>
+        </div>
+      </div>
+      <table class="m">
+        <thead><tr><th>名称</th><th>平台</th><th>网盘链接</th><th>集数</th><th>同步间隔</th><th>最后同步</th><th>状态</th><th></th></tr></thead>
+        <tbody id="showRows"></tbody>
+      </table>
+      <div class="empty" id="showEmpty" style="display:none">还没有追剧，先添加一个吧</div>
+    </div>
+  </section>
+
+
+  <section id="tab-folders" style="display:none">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">影视同步（原 Strm Sync）</h3>
+        <div class="row">
+          <button class="primary" onclick="syncFolders()">全部同步</button>
+          <button onclick="createFolder()">新增</button>
+          <button onclick="loadFolders()">刷新</button>
+        </div>
+      </div>
+      <div class="muted" style="margin-bottom:8px">
+        按 Alist 目录批量扫描并生成 strm 到 Emby 库；新集出现后按各自间隔自动同步，Emby 实时监控会立即收录。
+      </div>
+      <table class="m">
+        <thead><tr><th>Alist 目录</th><th>目标库</th><th>新增</th><th>同步间隔</th><th>上次同步</th><th>状态</th><th></th></tr></thead>
+        <tbody id="folderRows"></tbody>
+      </table>
+    </div>
+  </section>
+  <section id="tab-search" style="display:none">
+    <div class="card">
+      <h3>网盘搜索（PanSou 聚合）</h3>
+      <div class="row">
+        <input id="kw" placeholder="搜索剧名 / 资源名" style="flex:1;min-width:300px"
+               onkeydown="if(event.key==='Enter')doSearch()">
+        <label><input type="checkbox" class="cloud" value="quark" checked> 夸克</label>
+        <label><input type="checkbox" class="cloud" value="aliyun" checked> 阿里</label>
+        <label><input type="checkbox" class="cloud" value="115" checked> 115</label>
+        <button class="primary" onclick="doSearch()">搜索</button>
+      </div>
+      <div class="muted" id="searchInfo" style="margin-top:8px"></div>
+    </div>
+    <div id="searchResults"></div>
+  </section>
+
+  <section id="tab-logs" style="display:none">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">运行日志</h3>
+        <button onclick="loadLogs()">刷新</button>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>时间</th><th>级别</th><th>内容</th></tr></thead>
+        <tbody id="logRows"></tbody>
+      </table></div>
+    </div>
+  </section>
+</main>
+<div class="mask" id="editMask" style="display:none">
+  <div class="modal">
+    <h3>编辑「<span id="edTitle"></span>」</h3>
+    <label>名称<input type="text" id="edName" placeholder="名称"></label>
+    <label class="chk"><input type="checkbox" id="edAuto" onchange="editToggleAuto()"> 自动订阅（只填名称，每小时自动选优）</label>
+    <label class="chk"><input type="checkbox" id="edTidy"> 自动整理每集名称（同步后按 TMDB 改名）</label>
+    <label>网盘链接<input type="text" id="edUrl" placeholder="留空表示不修改"></label>
+    <label>提取码<input type="text" id="edPwd" placeholder="可选"></label>
+    <label>同步间隔（分钟）<input type="number" id="edInterval" min="1" max="1440"></label>
+    <div class="modal-acts">
+      <button class="ghost" onclick="closeEdit()">取消</button>
+      <button onclick="saveEdit()">保存</button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<div class="mask" id="folderMask" style="display:none">
+  <div class="modal">
+    <h3 id="fmTitle">新增同步目录</h3>
+    <label>Alist 目录<input type="text" id="fmAlist" placeholder="/每日更新/同步更新中/电影实时同步更新"></label>
+    <label>目标目录<input type="text" id="fmTarget" placeholder="/volume_img/xiaoya/电影/中国/云盘同步"></label>
+    <label>媒体库<input type="text" id="fmLib" placeholder="电影 / 电视剧 / 综艺 / 动漫 / 短剧"></label>
+    <label>同步间隔（分钟）<input type="number" id="fmInterval" min="5" max="1440" value="120"></label>
+    <label class="chk"><input type="checkbox" id="fmEnabled" checked> 启用自动同步</label>
+    <div class="modal-acts">
+      <button class="ghost" onclick="closeFolder()">取消</button>
+      <button onclick="saveFolder()">保存</button>
+    </div>
+  </div>
+</div>
+<script>
+const PLAT = {quark:'夸克', aliyun:'阿里', '115':'115', baidu:'百度', unknown:'其它'};
+let pollTimer = null;
+
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+  t.classList.add('active');
+  document.querySelectorAll('main > section').forEach(s => s.style.display = 'none');
+  document.getElementById('tab-' + t.dataset.tab).style.display = '';
+  if (t.dataset.tab === 'logs') loadLogs();
+  if (t.dataset.tab === 'folders') loadFolders();
+});
+
+function toast(msg, isErr) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.style.display = 'block';
+  el.style.borderColor = isErr ? '#6b3030' : '#35507a';
+  clearTimeout(el._t); el._t = setTimeout(() => el.style.display = 'none', 3000);
+}
+
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok || data.ok === false) throw new Error(data.msg || ('HTTP ' + r.status));
+  return data;
+}
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function loadStatus() {
+  try {
+    const d = await api('/api/status');
+    document.getElementById('stat').textContent =
+      `追剧 ${d.total} 部（启用 ${d.enabled}）`;
+    const st = d.state || {};
+    document.getElementById('syncState').textContent =
+      st.running ? '同步中…' : (st.last ? '上次全量 ' + st.last : '空闲');
+  } catch (e) {}
+}
+
+async function loadShows() {
+  const d = await api('/api/shows');
+  window.__shows = d.shows || [];
+  const rows = document.getElementById('showRows');
+  rows.innerHTML = (d.shows || []).map(s => {
+    const status = s.last_sync
+      ? (String(s.last_msg || '').startsWith('失败')
+          ? `<span class="err">失败</span>` : `<span class="ok">正常</span>`)
+      : '<span class="muted">待同步</span>';
+    return `<tr>
+      <td data-label="名称">${esc(s.name)} ${s.auto ? '<span class="pill" style="background:#243b53;color:#8ecae6">自动</span>' : ''}<div class="muted" style="font-size:12px">${esc(s.mount_path)}</div></td>
+      <td data-label="平台"><span class="pill">${PLAT[s.platform] || esc(s.platform)}</span></td>
+      <td data-label="链接">${s.share_url ? `<a class="link" href="${esc(s.share_url)}" target="_blank" rel="noreferrer" title="${esc(s.share_url)}">${esc(linkLabel(s.share_url))}</a>` : '<span class="muted">-</span>'}</td>
+      <td data-label="集数">${s.ep_count || 0}</td>
+      <td data-label="间隔">${s.interval_min || 10} 分钟
+        <button class="ghost" style="padding:0 6px" onclick="editInterval(${s.id},${s.interval_min || 10})">改</button>
+        ${s.last_sync ? `<div class="muted" style="font-size:12px">下次约 ${esc(nextSync(s.last_sync, s.interval_min || 10))}</div>` : ''}
+      </td>
+      <td class="muted" data-label="最近">${esc(s.last_sync || '-')}<div style="font-size:12px">${esc(s.last_msg || '')}</div></td>
+      <td data-label="状态">${s.enabled ? status : '<span class="muted">已暂停</span>'}</td>
+      <td class="acts" style="text-align:right;white-space:nowrap">
+        <button class="ghost" onclick="syncOne(${s.id})">同步</button>
+        <button class="ghost" onclick="editShow(${s.id})">编辑</button>
+        <button class="ghost" onclick="tidyShow(${s.id})">整理</button>
+        ${s.auto ? `<button class="ghost" onclick="renew(${s.id})">换源</button>` : ''}
+        <button class="ghost" onclick="toggle(${s.id})">${s.enabled ? '暂停' : '启用'}</button>
+        <button class="danger" onclick="delShow(${s.id}, '${esc(s.name)}')">删除</button>
+      </td></tr>`;
+  }).join('');
+  document.getElementById('showEmpty').style.display = (d.shows || []).length ? 'none' : '';
+  loadStatus();
+}
+
+function toggleAuto() {
+  const on = document.getElementById('addAuto').checked;
+  document.getElementById('addUrl').disabled = on;
+  document.getElementById('addPwd').disabled = on;
+  document.getElementById('addUrl').placeholder = on ? '自动订阅无需填链接' : '网盘分享链接（夸克/阿里/115）';
+}
+
+async function renew(id) {
+  toast('正在重新搜索最新资源…');
+  try {
+    const r = await api('/api/shows/' + id + '/renew', {method:'POST'});
+    toast('已换源：' + (r.share_id || ''));
+    loadShows();
+  } catch (e) { toast(e.message, true); }
+}
+
+function linkLabel(u) {
+  try {
+    const x = new URL(u);
+    const id = (u.split('/s/')[1] || '').split('?')[0].slice(0, 8);
+    return x.hostname.replace('www.', '') + (id ? ' \u00b7 ' + id : '');
+  } catch (e) { return u.slice(0, 28); }
+}
+
+async function addShow() {
+  const name = document.getElementById('addName').value.trim();
+  const url = document.getElementById('addUrl').value.trim();
+  const pwd = document.getElementById('addPwd').value.trim();
+  const kind = document.getElementById('addKind').value;
+  const auto = document.getElementById('addAuto').checked;
+  if (!name) return toast('名称要填', true);
+  if (!auto && !url) return toast('名称和链接都要填', true);
+  try {
+    await api('/api/shows', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name, url, pwd, kind, auto,
+        interval_min: parseInt(document.getElementById('addInterval').value, 10) || 10})});
+    document.getElementById('addName').value = '';
+    document.getElementById('addUrl').value = '';
+    document.getElementById('addPwd').value = '';
+    toast('已加入，正在挂载并生成 strm…');
+    loadShows();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function syncOne(id) { try { await api('/api/shows/' + id + '/sync', {method:'POST'}); toast('已开始同步'); loadShows(); } catch(e){ toast(e.message,true); } }
+async function syncAll() { try { await api('/api/sync', {method:'POST'}); toast('已开始全部同步'); loadShows(); } catch(e){ toast(e.message,true); } }
+function nextSync(last, minutes) {
+  const d = new Date(String(last).replace(' ', 'T'));
+  if (isNaN(d)) return '-';
+  d.setMinutes(d.getMinutes() + minutes);
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getMonth()+1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+async function editInterval(id, cur) {
+  const v = prompt('自动同步间隔（分钟，1-1440）', cur);
+  if (v === null) return;
+  const n = parseInt(v, 10);
+  if (!n || n < 1 || n > 1440) return toast('请输入 1-1440 的整数', true);
+  try {
+    await api('/api/shows/' + id + '/interval', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify({interval_min: n})});
+    toast('已改为每 ' + n + ' 分钟同步');
+    loadShows();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function toggle(id) { try { await api('/api/shows/' + id + '/toggle', {method:'POST'}); loadShows(); } catch(e){ toast(e.message,true); } }
+async function delShow(id, name) {
+  if (!confirm('彻底删除「' + name + '」？将同时移除 Alist 挂载、Emby 剧集条目和磁盘上的 strm 文件，不可恢复。')) return;
+  try { await api('/api/shows/' + id, {method:'DELETE'}); toast('已删除'); loadShows(); } catch(e){ toast(e.message,true); }
+}
+
+async function doSearch() {
+  const kw = document.getElementById('kw').value.trim();
+  if (!kw) return toast('请输入关键词', true);
+  const types = [...document.querySelectorAll('.cloud:checked')].map(x => x.value).join(',');
+  if (!types) return toast('至少选一个网盘', true);
+  document.getElementById('searchInfo').textContent = '搜索中…';
+  document.getElementById('searchResults').innerHTML = '';
+  try {
+    const d = await api(`/api/search?kw=${encodeURIComponent(kw)}&types=${types}`);
+    renderSearch(d);
+  } catch (e) {
+    document.getElementById('searchInfo').textContent = '';
+    toast('搜索失败: ' + e.message, true);
+  }
+}
+
+function renderSearch(d) {
+  const info = document.getElementById('searchInfo');
+  const res = d.results || {};
+  const total = Object.values(res).reduce((a, b) => a + b.length, 0);
+  info.textContent = `共 ${total} 条结果（PanSou 总计 ${d.total}）`;
+  const box = document.getElementById('searchResults');
+  const order = ['quark', 'aliyun', '115'];
+  box.innerHTML = order.map(cloud => {
+    const items = res[cloud] || [];
+    if (!items.length) return '';
+    return `<div class="card"><h3>${PLAT[cloud] || cloud} · ${items.length} 条</h3>` +
+      items.map(it => `<div class="item"><div class="main">
+        <div class="note">${esc(it.note || '(无标题)')}</div>
+        <div class="meta">${esc(it.datetime || '')} ${it.password ? '· 提取码 ' + esc(it.password) : ''} · ${esc(it.source || '')}
+          <a href="${esc(it.url)}" target="_blank" style="color:#7aa7ff;margin-left:8px">打开</a></div>
+        </div>
+        <button onclick="prefill('${esc(it.note || '').replace(/'/g, '')}', '${esc(it.url)}', '${esc(it.password || '')}')">加入追剧</button>
+      </div>`).join('') + '</div>';
+  }).join('') || '<div class="card empty">没有结果</div>';
+}
+
+function prefill(note, url, pwd) {
+  document.querySelector('.tab[data-tab="shows"]').click();
+  document.getElementById('addName').value = (note || '').slice(0, 40);
+  document.getElementById('addUrl').value = url;
+  document.getElementById('addPwd').value = pwd || '';
+  document.getElementById('addName').focus();
+}
+
+
+async function loadFolders() {
+  try {
+    const d = await api('/api/folders');
+    const rows = d.folders || [];
+    window.__folders = rows;
+    document.getElementById('folderRows').innerHTML = rows.map(f => `
+      <tr>
+        <td data-label="目录" style="word-break:break-all">${esc(f.alist_path)}</td>
+        <td data-label="库">${esc(f.library)}</td>
+        <td data-label="新增" class="ok">+${f.last_new || 0}</td>
+        <td data-label="间隔"><span class="muted">${f.interval_min || 0} 分钟</span>
+            <button onclick="editFolderInterval(${f.id},${f.interval_min || 0})" style="padding:2px 8px">改</button></td>
+        <td class="muted" data-label="上次" style="white-space:nowrap">${esc(f.last_sync || '--')}<br><span style="font-size:12px">下次 ${esc(f.next_sync || '--')}</span></td>
+        <td data-label="状态" class="${(f.last_msg || '').startsWith('失败') ? 'err' : 'muted'}" style="word-break:break-all">${esc(f.last_msg || '未运行')}</td>
+        <td class="acts" style="white-space:nowrap">
+          <button onclick="syncFolder(${f.id})">同步</button>
+          <button onclick="toggleFolder(${f.id},${f.enabled ? 0 : 1})">${f.enabled ? '停用' : '启用'}</button>
+          <button onclick="editFolder(${f.id})">编辑</button>
+          <button class="err" onclick="deleteFolder(${f.id})">删除</button>
+        </td>
+      </tr>`).join('') || '<tr><td colspan="7" class="muted">还没有同步目录</td></tr>';
+    document.getElementById('syncState').textContent = d.running ? '影视同步中…' : '';
+  } catch (e) {}
+}
+
+async function syncFolder(id) {
+  const r = await api('/api/folders/' + id + '/sync', {method: 'POST'});
+  if (r && r.ok) toast('已开始同步');
+}
+
+async function syncFolders() {
+  const r = await api('/api/folders/sync', {method: 'POST'});
+  toast(r && r.ok ? '已开始同步全部目录' : (r && r.msg) || '启动失败');
+}
+
+async function toggleFolder(id, enabled) {
+  try {
+    await api('/api/folders/' + id + '/toggle',
+      {method: 'POST', headers: {'Content-Type': 'application/json'},
+       body: JSON.stringify({enabled: !!enabled})});
+    toast(enabled ? '已启用' : '已停用');
+    loadFolders();
+  } catch (e) { toast('操作失败: ' + e.message); }
+}
+
+async function editFolderInterval(id, cur) {
+  const v = prompt('同步间隔（分钟，5–1440）', cur || 120);
+  if (v === null) return;
+  const r = await api('/api/folders/' + id + '/interval',
+    {method: 'POST', headers: {'Content-Type': 'application/json'},
+     body: JSON.stringify({interval_min: Number(v)})});
+  if (r && r.ok) loadFolders(); else toast((r && r.msg) || '间隔无效');
+}
+
+
+let fmId = null;
+function createFolder() {
+  fmId = null;
+  document.getElementById('fmTitle').textContent = '新增同步目录';
+  document.getElementById('fmAlist').value = '';
+  document.getElementById('fmTarget').value = '';
+  document.getElementById('fmLib').value = '';
+  document.getElementById('fmInterval').value = 120;
+  document.getElementById('fmEnabled').checked = true;
+  document.getElementById('folderMask').style.display = 'flex';
+}
+function editFolder(id) {
+  const f = (window.__folders || []).find(x => x.id === id);
+  if (!f) return toast('数据还没加载好，稍后重试', true);
+  fmId = id;
+  document.getElementById('fmTitle').textContent = '编辑「' + (f.alist_path || '') + '」';
+  document.getElementById('fmAlist').value = f.alist_path || '';
+  document.getElementById('fmTarget').value = f.target_path || '';
+  document.getElementById('fmLib').value = f.library || '';
+  document.getElementById('fmInterval').value = f.interval_min || 120;
+  document.getElementById('fmEnabled').checked = !!f.enabled;
+  document.getElementById('folderMask').style.display = 'flex';
+}
+function closeFolder() { document.getElementById('folderMask').style.display = 'none'; fmId = null; }
+async function saveFolder() {
+  const body = {
+    alist_path: document.getElementById('fmAlist').value.trim(),
+    target_path: document.getElementById('fmTarget').value.trim(),
+    library: document.getElementById('fmLib').value.trim(),
+    interval_min: Number(document.getElementById('fmInterval').value || 120),
+    enabled: document.getElementById('fmEnabled').checked
+  };
+  const url = fmId ? '/api/folders/' + fmId : '/api/folders/create';
+  try {
+    const r = await api(url, {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)});
+    if (r && r.ok) { toast(fmId ? '已保存' : '已新增'); closeFolder(); loadFolders(); }
+    else toast((r && r.msg) || '保存失败', true);
+  } catch (e) { toast('保存失败: ' + e.message, true); }
+}
+async function deleteFolder(id) {
+  const f = (window.__folders || []).find(x => x.id === id);
+  if (!confirm('删除同步目录配置「' + ((f && f.alist_path) || id) + '」？\n已生成的媒体文件会保留。')) return;
+  try {
+    const r = await api('/api/folders/' + id + '/delete', {method: 'POST'});
+    if (r && r.ok) { toast('已删除'); loadFolders(); } else toast((r && r.msg) || '删除失败', true);
+  } catch (e) { toast('删除失败: ' + e.message, true); }
+}
+let editingId = null;
+function editShow(id) {
+  const s = (window.__shows || []).find(x => x.id === id);
+  if (!s) return toast('数据还没加载好，稍后重试', true);
+  editingId = id;
+  document.getElementById('edTitle').textContent = s.name;
+  document.getElementById('edName').value = s.name || '';
+  document.getElementById('edAuto').checked = !!s.auto;
+  document.getElementById('edTidy').checked = !!s.tidy;
+  document.getElementById('edUrl').value = '';
+  document.getElementById('edPwd').value = '';
+  document.getElementById('edInterval').value = s.interval_min || 10;
+  editToggleAuto();
+  document.getElementById('editMask').style.display = 'flex';
+}
+function closeEdit() { document.getElementById('editMask').style.display = 'none'; editingId = null; }
+function editToggleAuto() {
+  const on = document.getElementById('edAuto').checked;
+  document.getElementById('edUrl').disabled = on;
+  document.getElementById('edPwd').disabled = on;
+  document.getElementById('edUrl').placeholder = on ? '自动订阅无需填链接（留空不修改）' : '留空表示不修改当前链接';
+}
+async function tidyShow(id) {
+  toast('开始整理每集名称…');
+  try { await api('/api/shows/' + id + '/tidy', {method:'POST'}); setTimeout(loadShows, 1500); }
+  catch (e) { toast(e.message, true); }
+}
+async function saveEdit() {
+  if (!editingId) return;
+  const s = (window.__shows || []).find(x => x.id === editingId) || {};
+  const name = document.getElementById('edName').value.trim();
+  const auto = document.getElementById('edAuto').checked;
+  const rawUrl = document.getElementById('edUrl').value.trim();
+  const url = (rawUrl && rawUrl !== (s.share_url || '')) ? rawUrl : '';
+  const pwd = document.getElementById('edPwd').value.trim();
+  const interval_min = parseInt(document.getElementById('edInterval').value, 10) || 10;
+  const tidy = document.getElementById('edTidy').checked;
+  if (!name) return toast('名称不能为空', true);
+  if (!auto && !s.share_url && !url) return toast('手动模式需要网盘链接', true);
+  try {
+    await api('/api/shows/' + editingId + '/edit', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name, auto, url, pwd, interval_min, tidy})});
+    toast('已保存，正在按新设置同步');
+    closeEdit();
+    loadShows();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function loadLogs() {
+  try {
+    const d = await api('/api/logs');
+    document.getElementById('logRows').innerHTML = (d.logs || []).map(l =>
+      `<tr><td class="muted" style="white-space:nowrap">${esc(l.ts)}</td>
+       <td class="${l.level === 'ERROR' ? 'err' : (l.level === 'WARN' ? 'warn' : 'ok')}">${esc(l.level)}</td>
+       <td style="word-break:break-all">${esc(l.message)}</td></tr>`).join('');
+  } catch (e) {}
+}
+
+loadShows();
+setInterval(() => {
+  loadShows();
+  if (document.getElementById('tab-folders').style.display !== 'none') loadFolders();
+}, 6000);
+</script>
+</body>
+</html>

@@ -1,0 +1,1628 @@
+"""追剧助手：把网盘分享挂到 Alist，生成 strm 交给 Emby，并支持 PanSou 网盘搜索。"""
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+CN_TZ = timezone(timedelta(hours=8))
+
+from flask import Flask, jsonify, request, render_template
+
+import enrich
+import folders
+import naming
+import quark
+import metadata
+import tidy
+import quality
+from core import (Alist, Emby, LIB_PATH, LIB_ROOT, MOUNT_ROOT, SHARE_ROOT,
+                  STREAM_BASE, detect_platform, exec_script, run_shell, pansou_search,
+                  parse_share_url, share_url)
+
+DB_PATH = os.environ.get("DB_PATH", "/app/chase.db")
+SYNC_INTERVAL = int(os.environ.get("SYNC_INTERVAL", "600"))
+
+app = Flask(__name__)
+_lock = threading.Lock()
+_state = {"running": False, "current": "", "progress": "", "last": ""}
+_db_lock = threading.Lock()
+_show_lock = threading.Lock()
+
+alist = Alist()
+emby = Emby()
+
+
+# ---------------------------------------------------------------- DB
+def get_db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    conn = get_db()
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS shows (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        platform TEXT,
+        share_id TEXT,
+        share_pwd TEXT,
+        mount_path TEXT,
+        storage_id INTEGER,
+        emby_id TEXT,
+        kind TEXT DEFAULT 'tv',
+        enabled INTEGER DEFAULT 1,
+        created_at TEXT,
+        last_sync TEXT,
+        last_msg TEXT,
+        ep_count INTEGER DEFAULT 0,
+        files TEXT DEFAULT '[]',
+        auto INTEGER DEFAULT 0,
+        search_kw TEXT
+    );
+    CREATE TABLE IF NOT EXISTS logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT,
+        show_id INTEGER,
+        level TEXT,
+        message TEXT
+    );
+    CREATE TABLE IF NOT EXISTS pending_movies (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT,
+        kind TEXT,
+        alist_path TEXT,
+        files TEXT,
+        note TEXT,
+        created_at TEXT,
+        updated_at TEXT,
+        target TEXT
+    );
+    """)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(shows)")}
+    if "interval_min" not in cols:
+        conn.execute("ALTER TABLE shows ADD COLUMN interval_min INTEGER DEFAULT 10")
+    if "tidy" not in cols:
+        conn.execute("ALTER TABLE shows ADD COLUMN tidy INTEGER DEFAULT 1")
+    if "mode" not in cols:
+        conn.execute("ALTER TABLE shows ADD COLUMN mode TEXT DEFAULT 'share'")
+    if "dest_fid" not in cols:
+        conn.execute("ALTER TABLE shows ADD COLUMN dest_fid TEXT")
+    if "auto" not in cols:
+        conn.execute("ALTER TABLE shows ADD COLUMN auto INTEGER DEFAULT 0")
+    if "search_kw" not in cols:
+        conn.execute("ALTER TABLE shows ADD COLUMN search_kw TEXT")
+    if "last_opt" not in cols:
+        conn.execute("ALTER TABLE shows ADD COLUMN last_opt TEXT")
+    if "spec" not in cols:
+        conn.execute("ALTER TABLE shows ADD COLUMN spec TEXT")
+    if "score" not in cols:
+        conn.execute("ALTER TABLE shows ADD COLUMN score INTEGER DEFAULT 0")
+    if "needs_rebuild" not in cols:
+        conn.execute("ALTER TABLE shows ADD COLUMN needs_rebuild INTEGER DEFAULT 0")
+    conn.commit()
+    conn.close()
+    folders.init_tables(DB_PATH)
+
+
+def log(msg, level="INFO", show_id=None):
+    ts = now()
+    try:
+        conn = get_db()
+        conn.execute("INSERT INTO logs (ts, show_id, level, message) VALUES (?,?,?,?)",
+                     (ts, show_id, level, str(msg)[:2000]))
+        conn.commit()
+        conn.close()
+    except sqlite3.Error:
+        pass
+    print(f"[{ts}] {level} {msg}", flush=True)
+
+
+def now():
+    return datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---------------------------------------------------------------- 同步核心
+def write_strm(items, show_id=None, overwrite=False):
+    """items: [(target_relpath, url)]，返回写入条数。overwrite=True 时强制覆盖已有文件。"""
+    if not items:
+        return 0
+    written = 0
+    chunk, size = [], 0
+    chunks = []
+    for rel, url in items:
+        if overwrite:
+            line = (f"mkdir -p {q(LIB_ROOT + '/' + rel.rsplit('/', 1)[0])} && "
+                    f"printf '%s\\n' {q(url)} > {q(LIB_ROOT + '/' + rel)} && echo OK")
+        else:
+            line = (f"mkdir -p {q(LIB_ROOT + '/' + rel.rsplit('/', 1)[0])} && "
+                    f"if [ -e {q(LIB_ROOT + '/' + rel)} ]; then echo SKIP; "
+                    f"else printf '%s\\n' {q(url)} > {q(LIB_ROOT + '/' + rel)} && echo OK; fi")
+        if len(line.encode()) > 4000:
+            line = ("mkdir -p %s && printf '%%s\\n' %s > %s") % (
+                q(LIB_ROOT + '/' + rel.rsplit('/', 1)[0]), q(url), q(LIB_ROOT + '/' + rel))
+        if chunk and (size + len(line.encode()) > 12000 or len(chunk) >= 30):
+            chunks.append(chunk)
+            chunk, size = [], 0
+        chunk.append(line)
+        size += len(line.encode())
+    if chunk:
+        chunks.append(chunk)
+    for i, chunk in enumerate(chunks):
+        script = "\n".join(chunk)
+        code, out, err = exec_script(script, timeout=300)
+        if code != 0:
+            log(f"写入批次 {i + 1} 失败(exit {code}): {err[:300]}", "ERROR", show_id)
+            continue
+        written += out.count("OK")
+        if out.count("SKIP"):
+            log(f"批次 {i + 1}: {out.count('SKIP')} 条已存在", "INFO", show_id)
+    return written
+
+
+def q(text):
+    return "'" + str(text).replace("'", "'\\''") + "'"
+
+
+def cleanup_stale(show_name, keep_rels, show_id=None):
+    """删除该剧目录下不在本次清单里的旧 .strm（改名/重编号后的残留）。"""
+    show_dir = f"{LIB_ROOT}/{naming.sanitize(show_name)}"
+    code, out, err = exec_script(f"find {q(show_dir)} -name '*.strm' -print", timeout=120)
+    if code not in (0, 1):
+        log(f"清理残留失败: {err[:200]}", "WARN", show_id)
+        return 0
+    if not keep_rels:
+        return 0
+    keep = {f"{LIB_ROOT}/{rel}" for rel in keep_rels}
+    stale = [p.strip() for p in out.splitlines() if p.strip() and p.strip() not in keep]
+    if not stale:
+        return 0
+    exec_script("\n".join(f"rm -f {q(p)}" for p in stale), timeout=180)
+    log(f"清理残留 strm {len(stale)} 个", "INFO", show_id)
+    return len(stale)
+
+
+def make_url(mount_path, rel):
+    parts = [p for p in (mount_path + "/" + rel).split("/") if p]
+    return STREAM_BASE + "/" + "/".join(urllib.parse.quote(p, safe="") for p in parts)
+
+
+def prepare(show):
+    """挂载分享并返回 storage_id。"""
+    platform = show["platform"]
+    creds = alist.credentials()
+    mount_path = show["mount_path"]
+    existing = alist.find_storage(mount_path)
+    if existing:
+        return existing.get("id")
+    if platform == "quark":
+        addition = {"cookie": creds["quark_cookie"], "share_id": show["share_id"],
+                    "share_pwd": show["share_pwd"] or "", "root_folder_id": "0",
+                    "order_by": "name", "order_direction": "asc"}
+        driver = "QuarkShare"
+    elif platform == "aliyun":
+        addition = {"share_id": show["share_id"], "share_pwd": show["share_pwd"] or "",
+                    "ShareToken": "", "root_folder_id": "root", "order_by": "name",
+                    "order_direction": "asc"}
+        driver = "AliyundriveShare2Open"
+    elif platform == "115":
+        addition = {"cookie": creds["115_cookie"], "qrcode_token": "", "qrcode_source": "",
+                    "page_size": 1200, "limit_rate": 24, "share_code": show["share_id"],
+                    "receive_code": show["share_pwd"] or "", "root_folder_id": "0"}
+        driver = "115 Share"
+    else:
+        raise RuntimeError(f"暂不支持该网盘: {platform}")
+    sid = alist.create_storage(mount_path, driver, addition)
+    for _ in range(10):
+        time.sleep(2)
+        try:
+            alist.list_dir(mount_path, per_page=1)
+            break
+        except Exception:
+            continue
+    return sid
+
+
+def switch_to_transfer(show):
+    """把夸克分享转存到自有网盘，并把挂载换成 Quark（自有网盘）驱动。返回新 storage_id。"""
+    creds = alist.credentials()
+    cookie = creds.get("quark_cookie")
+    if not cookie:
+        raise RuntimeError("没有可用的夸克网盘 cookie，无法转存")
+    old = alist.find_storage(show["mount_path"])
+    dest, files, title = quark.transfer_share(
+        cookie, show["share_id"], show["name"],
+        on_log=lambda m: log(m, "INFO", show.get("id")))
+    if old:
+        try:
+            alist.delete_storage(old["id"])
+        except Exception:
+            pass
+        for _ in range(5):
+            time.sleep(1)
+            if not alist.find_storage(show["mount_path"]):
+                break
+        else:
+            # alist 的 delete 接口在某些版本上不认 JSON id，退化为把旧挂载改名挪走
+            alist.update_storage_field(old["id"], mount_path=f"/追剧/_old_{old['id']}",
+                                       remark="已失效的分享挂载")
+    addition = {"cookie": cookie, "root_folder_id": dest,
+                "order_by": "name", "order_direction": "asc"}
+    try:
+        sid = alist.create_storage(show["mount_path"], "Quark", addition)
+    except Exception:
+        # 服务端可能已经建好但响应丢失（重试就会撞 UNIQUE），回查一次
+        again = alist.find_storage(show["mount_path"])
+        if again and str(again.get("driver")) == "Quark":
+            sid = again["id"]
+        else:
+            raise
+    conn = get_db()
+    conn.execute("UPDATE shows SET storage_id=?, mode='transfer', dest_fid=? WHERE id=?",
+                 (sid, dest, show["id"]))
+    conn.commit()
+    conn.close()
+    return sid
+
+
+
+def _ensure_storage(show):
+    """确保 Alist 挂载存在。g-box 容器重启会清掉自定义挂载，这里按需重建。"""
+    mp = show.get("mount_path") or ""
+    st = alist.find_storage(mp)
+    if st and st.get("status") == "work":
+        sid = st.get("id")
+        if str(show.get("storage_id")) != str(sid):
+            conn = get_db()
+            conn.execute("UPDATE shows SET storage_id=? WHERE id=?", (sid, show["id"]))
+            conn.commit()
+            conn.close()
+        return sid
+    mode = show.get("mode") or "share"
+    dest = None
+    if mode == "transfer":
+        cookie = alist.credentials().get("quark_cookie") or ""
+        dest = show.get("dest_fid") or (quark.find_folder(cookie, show["name"]) if cookie else None)
+        if dest:
+            addition = {"cookie": cookie, "root_folder_id": dest,
+                        "order_by": "name", "order_direction": "asc"}
+            try:
+                sid = alist.create_storage(mp, "Quark", addition)
+            except Exception:
+                again = alist.find_storage(mp)
+                if not again:
+                    raise
+                sid = again["id"]
+            log(f"已重建挂载 {mp}（转存目录 {dest}）", "WARN", show.get("id"))
+        else:
+            sid = prepare(show)
+    else:
+        sid = prepare(show)
+        log(f"已重建挂载 {mp}", "WARN", show.get("id"))
+    conn = get_db()
+    if dest:
+        conn.execute("UPDATE shows SET storage_id=?, dest_fid=? WHERE id=?", (sid, dest, show["id"]))
+    else:
+        conn.execute("UPDATE shows SET storage_id=? WHERE id=?", (sid, show["id"]))
+    conn.commit()
+    conn.close()
+    return sid
+
+
+WASH_TARGET_SCORE = int(os.environ.get("WASH_TARGET_SCORE", "1200"))
+AUTO_PLATFORMS = ("quark", "aliyun", "115")
+
+
+def _strip_book(name):
+    return (name or "").strip().strip("《》「」")
+
+
+def _probe_media_ok(mount_path: str, rel: str):
+    """抽查新源里的文件是否真是可播视频：拒绝 PNG 头假 MP4、HTML 错误页、非 206 响应。"""
+    url = (STREAM_BASE + "/" + urllib.parse.quote(mount_path.strip("/"))
+           + "/" + urllib.parse.quote(str(rel).strip("/")))
+    req = urllib.request.Request(url, headers={"Range": "bytes=0-63"})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            if resp.status not in (200, 206):
+                return False, f"HTTP {resp.status}"
+            head = resp.read(64)
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"[:100]
+    low = head[:64].lower()
+    if (head.startswith(b"\x89PNG") or low.startswith(b"<!doctype") or low.startswith(b"<html")
+            or head.startswith(b"{") or b'"code":' in head[:64] or b"failed" in low):
+        return False, "文件头不是视频（图片/错误页）"
+    if not head:
+        return False, "空响应"
+    return True, ""
+
+
+def _switch_source(show, platform, share_id, pwd, show_id=None):
+    """把这条追剧的分享源换成新的：先保留旧挂载 → 建新 → 验证 → 再回收旧内容。
+
+    旧挂载先改名到 /追剧/_old_<id> 占位，新源验证失败会自动还原，
+    避免洗版中途失败导致旧版本直接丢失。"""
+    old = alist.find_storage(show["mount_path"])
+    old_mode = show.get("mode") or "share"
+    old_tmp = None
+    if old:
+        old_tmp = f"{MOUNT_ROOT}/_old_{old['id']}"
+        try:
+            alist.update_storage_field(old["id"], mount_path=old_tmp)
+        except Exception as exc:
+            log(f"旧挂载暂存失败: {exc}", "WARN", show_id)
+            old_tmp = None
+    new_sid = None
+    old_platform, old_share, old_pwd = show.get("platform"), show.get("share_id"), show.get("share_pwd") or ""
+    try:
+        conn = get_db()
+        conn.execute("UPDATE shows SET platform=?, share_id=?, share_pwd=? WHERE id=?",
+                     (platform, share_id, pwd or "", show["id"]))
+        conn.commit()
+        conn.close()
+        show["platform"], show["share_id"], show["share_pwd"] = platform, share_id, pwd or ""
+        if platform == "quark":
+            ok, title, count, err = quark.probe_share(share_id, pwd or "")
+            if not (ok and count):
+                raise ShareEmpty(err or "分享里没有文件")
+        new_sid = prepare(show)
+        show["storage_id"] = new_sid
+        files = alist.walk(show["mount_path"], deadline=120)
+        exts = tuple(naming.VIDEO_EXT)
+        videos = [f for f in files if str(f[0]).lower().endswith(exts)]
+        if not videos:
+            raise ShareEmpty("挂载后没有视频文件")
+        ok, why = _probe_media_ok(show["mount_path"], videos[0][0])
+        if not ok:
+            ok2, why2 = _probe_media_ok(show["mount_path"], videos[min(5, len(videos) - 1)][0])
+            if not ok2:
+                raise ShareEmpty(f"该源文件不可播（{why or why2}），已跳过")
+    except Exception:
+        # 回滚：DB 记录、新挂载、旧挂载全部还原
+        try:
+            conn = get_db()
+            conn.execute("UPDATE shows SET platform=?, share_id=?, share_pwd=? WHERE id=?",
+                         (old_platform, old_share, old_pwd, show["id"]))
+            conn.commit()
+            conn.close()
+        except sqlite3.Error:
+            pass
+        cur = alist.find_storage(show["mount_path"])
+        if cur and cur.get("id") != (old or {}).get("id"):
+            try:
+                alist.delete_storage(cur["id"])
+            except Exception:
+                pass
+        if old and old_tmp:
+            try:
+                alist.update_storage_field(old["id"], mount_path=show["mount_path"])
+            except Exception as exc:
+                log(f"旧挂载还原失败: {exc}", "ERROR", show_id)
+        raise
+    # 新源已验证，回收旧版本
+    if old:
+        if old_mode == "transfer" and old_tmp:
+            try:
+                n = alist.remove_contents(old_tmp)
+                log(f"洗版回收：旧转存目录已清除 {n} 项（网盘回收站）", "INFO", show_id)
+            except Exception as exc:
+                log(f"洗版回收失败（跳过）: {exc}", "WARN", show_id)
+        try:
+            alist.delete_storage(old["id"])
+        except Exception as exc:
+            log(f"旧挂载删除失败: {exc}", "WARN", show_id)
+    conn = get_db()
+    conn.execute("UPDATE shows SET storage_id=?, mode='share', dest_fid=NULL, needs_rebuild=1 WHERE id=?",
+                 (new_sid, show["id"]))
+    conn.commit()
+    conn.close()
+    q_spec = show.get("spec") or ""
+    log(f"自动订阅：已切换源 {platform} {share_id}（{len(videos)} 个视频，{q_spec or '规格待同步'}）", "OK", show_id)
+    return show
+
+
+def resolve_auto(show, show_id=None):
+    """自动订阅：按名称搜索 PanSou，取发布时间最新且可用的源。"""
+    kw = _strip_book(show.get("search_kw") or show.get("name"))
+    log(f"自动订阅：搜索「{kw}」", "INFO", show_id)
+    data = pansou_search(kw)
+    cands = []
+    for platform, items in (data.get("results") or {}).items():
+        for it in items or []:
+            cands.append(((it.get("datetime") or ""), platform, it))
+    cands.sort(key=lambda x: x[0], reverse=True)
+    if not cands:
+        raise ShareEmpty(f"自动订阅：没搜到「{kw}」的网盘资源")
+    tried = 0
+    for dt, platform, it in cands:
+        if platform not in AUTO_PLATFORMS:
+            continue
+        p, sid, pwd = parse_share_url(it.get("url") or "", it.get("password") or "")
+        if not sid:
+            continue
+        tried += 1
+        if tried > 8:
+            break
+        note = (it.get("note") or "")[:30]
+        log(f"  候选[{tried}] {platform} {sid} {dt[:10]} {note}", "INFO", show_id)
+        try:
+            return _switch_source(show, p, sid, pwd, show_id)
+        except Exception as exc:
+            log(f"  跳过该源: {exc}", "WARN", show_id)
+    raise ShareEmpty(f"自动订阅：搜到 {len(cands)} 条，但没有可用的源")
+
+
+class ShareEmpty(RuntimeError):
+    """分享里读不到任何文件（已失效/内容被删/链接不对）。"""
+
+
+def _try_transfer(show, show_id):
+    """尝试转存；失败时把底层原因带出来，而不是笼统的「分享里没有找到视频文件」。"""
+    try:
+        switch_to_transfer(show)
+    except ShareEmpty:
+        raise
+    except Exception as exc:
+        ok, title, count, err = quark.probe_share(show["share_id"], show.get("share_pwd") or "")
+        if not ok:
+            raise ShareEmpty(err) from exc
+        if count == 0:
+            raise ShareEmpty("分享里没有文件（夸克返回 0 项），可能已失效或内容被删") from exc
+        raise RuntimeError(f"转存失败：{exc}") from exc
+
+
+def _cand_info(show_name, platform, share_id, pwd):
+    """探测候选源：{eps: 可解析集数, ts: 最新文件时间(ms)}；非夸克或不可用返回 None。"""
+    if platform != "quark":
+        return None
+    try:
+        stoken, title, videos = quark.share_walk(share_id)
+    except Exception:
+        return None
+    if not videos:
+        return None
+    rows = [(v.get("path") or "", int(v.get("size") or 0)) for v in videos]
+    try:
+        eps = len(naming.parse_files(show_name, rows) or [])
+    except Exception:
+        eps = 0
+    ts = max(int(v.get("ts") or 0) for v in videos)
+    sc, _sp, lab = quality.best_of([p for p, _s in rows])
+    return {"eps": eps, "ts": ts, "score": sc, "spec": lab}
+
+
+def _fmt_ts(ts):
+    if not ts:
+        return "未知"
+    return datetime.fromtimestamp(ts / 1000, CN_TZ).strftime("%m-%d %H:%M")
+
+
+def optimize_auto(show, show_id=None, force=False):
+    """自动选优：按各候选源里“最新文件时间”排序，集数作为约束，明显更新才切换。"""
+    kw = _strip_book(show.get("search_kw") or show.get("name"))
+    try:
+        data = pansou_search(kw)
+    except Exception as exc:
+        log(f"选优搜索失败: {exc}", "WARN", show_id)
+        return False
+    cands = []
+    for platform, items in (data.get("results") or {}).items():
+        for it in items or []:
+            cands.append(((it.get("datetime") or ""), platform, it))
+    cands.sort(key=lambda x: x[0], reverse=True)
+    name = show.get("name") or ""
+    found = []
+    seen = set()
+    for dt, platform, it in cands[:8]:
+        if platform not in AUTO_PLATFORMS:
+            continue
+        p, sid, pwd = parse_share_url(it.get("url") or "", it.get("password") or "")
+        if not sid or (p, sid) in seen:
+            continue
+        seen.add((p, sid))
+        info = _cand_info(name, p, sid, pwd)
+        if not info or info["eps"] <= 0:
+            continue
+        found.append({"platform": p, "share_id": sid, "pwd": pwd, **info})
+        if len(found) >= 6:
+            break
+    conn = get_db()
+    conn.execute("UPDATE shows SET last_opt=? WHERE id=?", (now(), show["id"]))
+    conn.commit()
+    conn.close()
+    if not found:
+        log("选优：没有可用的候选源", "WARN", show_id)
+        return False
+    best = max(found, key=lambda c: (c.get("score") or 0, c["ts"]))
+    name = show.get("name") or ""
+    cur = _cand_info(name, show.get("platform"), show.get("share_id") or "", "")
+    cur_ts = (cur or {}).get("ts") or 0
+    cur_score = (cur or {}).get("score") or int(show.get("score") or 0)
+    cur_spec = (cur or {}).get("spec") or show.get("spec") or "未知"
+    cur_eps = (cur or {}).get("eps") or int(show.get("ep_count") or 0)
+    best_score = best.get("score") or 0
+    same = (best["platform"] == show.get("platform") and best["share_id"] == show.get("share_id"))
+    if same:
+        log(f"选优：当前源最优/最新（{cur_spec}，{_fmt_ts(best['ts'])}）", "INFO", show_id)
+        return False
+    reason = ""
+    if force:
+        reason = "手动换源"
+    elif best_score >= cur_score + 120:
+        if cur_score >= WASH_TARGET_SCORE:
+            log(f"选优：当前已达洗版目标档位（{cur_spec} ≥ {WASH_TARGET_SCORE}），不再升级", "INFO", show_id)
+            return False
+        reason = "画质升级"
+    elif best_score >= cur_score - 40 and best["ts"] > cur_ts + 600:
+        reason = "追新"
+    elif best["ts"] > cur_ts + 600 and (best.get("eps") or 0) > cur_eps:
+        reason = "追新（画质较低）"
+    if not reason:
+        log(f"选优：候选 {best['share_id']}（{best.get('spec')}，最新 {_fmt_ts(best['ts'])}）"
+            f" 不比当前（{cur_spec}，{_fmt_ts(cur_ts)}）更优，保持不动", "INFO", show_id)
+        return False
+    log(f"选优[{reason}]：{show.get('share_id')}（{cur_spec} / 最新 {_fmt_ts(cur_ts)}）"
+        f" -> {best['share_id']}（{best.get('spec')} / 最新 {_fmt_ts(best['ts'])}）", "OK", show_id)
+    _switch_source(show, best["platform"], best["share_id"], best["pwd"], show_id)
+    try:
+        conn = get_db()
+        conn.execute("UPDATE shows SET spec=?, score=? WHERE id=?",
+                     (best.get("spec"), best_score, show["id"]))
+        conn.commit()
+        conn.close()
+    except sqlite3.Error:
+        pass
+    return True
+
+
+def optimize_loop():
+    """每个自动订阅每小时选优一次。"""
+    while True:
+        try:
+            conn = get_db()
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM shows WHERE auto=1 AND enabled=1").fetchall()]
+            conn.close()
+            for show in rows:
+                last = show.get("last_opt") or ""
+                if last and _hours_since(last) < 1:
+                    continue
+                if _state.get("running"):
+                    continue
+                try:
+                    if optimize_auto(show, show["id"]):
+                        threading.Thread(target=sync_show, args=(show["id"],), daemon=True).start()
+                except Exception as exc:
+                    log(f"选优异常: {exc}", "WARN", show["id"])
+        except Exception:
+            pass
+        time.sleep(300)
+
+
+def _hours_since(ts):
+    try:
+        t = datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S")
+        return (datetime.now() - t).total_seconds() / 3600.0
+    except Exception:
+        return 999
+
+
+def _save_season_labels(show_id, pmap):
+    """把「并行目录 → 季」的目录名记下来，Emby 的季名就用这个（而不是默认的 第 N 季）。"""
+    conn = get_db()
+    conn.execute("CREATE TABLE IF NOT EXISTS season_labels (show_id INTEGER, season INTEGER,"
+                 " label TEXT, PRIMARY KEY (show_id, season))")
+    conn.execute("DELETE FROM season_labels WHERE show_id=?", (show_id,))
+    seen = {}
+    for d, season in (pmap or {}).items():
+        label = d.rsplit("/", 1)[-1].strip() if d else ""
+        if label:
+            seen[int(season)] = label
+    for season, label in seen.items():
+        conn.execute("INSERT OR REPLACE INTO season_labels (show_id, season, label) VALUES (?,?,?)",
+                     (show_id, season, label))
+    conn.commit()
+    conn.close()
+
+
+def _apply_season_labels(show_id, series_id, retries=4):
+    conn = get_db()
+    rows = conn.execute("SELECT season, label FROM season_labels WHERE show_id=?", (show_id,)).fetchall()
+    conn.close()
+    labels = {int(r["season"]): r["label"] for r in rows}
+    if not labels or not series_id:
+        return 0
+    token, uid = enrich.login()
+    em = metadata.EmbyMeta(token=token, uid=uid)
+    n = 0
+    for _ in range(retries):
+        d = em.get_json(f"/emby/Shows/{series_id}/Seasons?Fields=Name,IndexNumber") or {}
+        items = d.get("Items") or []
+        hit = 0
+        for s in items:
+            idx = int(s.get("IndexNumber") or 0)
+            want = labels.get(idx)
+            if not want or s.get("Name") == want:
+                continue
+            cur = em.get_json(f"/emby/Users/{uid}/Items/{s['Id']}") or {}
+            if not cur:
+                continue
+            cur["Id"] = s["Id"]
+            cur["Name"] = want
+            cur["SortName"] = want
+            if em.update_item(s["Id"], cur):
+                n += 1
+                hit += 1
+        if hit == 0 and all(s.get("Name") == labels.get(int(s.get("IndexNumber") or 0)) for s in items):
+            break
+        time.sleep(8)
+    return n
+
+
+def _labels_bg(show_id, series_id):
+    try:
+        time.sleep(12)
+        _apply_season_labels(show_id, series_id)
+    except Exception as exc:
+        log(f"季名写入失败: {exc}", "WARN", show_id)
+
+
+def _archive_bg(show_id, name, spec_label, spec_score, kind="tv"):
+    """写 tvshow.nfo 与 .version.json，记录 TMDB 信息与当前画质规格。"""
+    try:
+        import html as _html
+        tmdb_id = overview = year = genres = None
+        if kind != "movie":
+            hit = None
+            try:
+                hit = metadata.search_series(name)
+            except Exception:
+                hit = None
+            if hit:
+                tmdb_id = hit.get("id")
+                overview = hit.get("overview")
+                y = (hit.get("first_air_date") or "")[:4]
+                year = int(y) if y.isdigit() else None
+                genres = [g.get("name") for g in hit.get("genres") or [] if g.get("name")]
+        show_dir = f"{LIB_ROOT}/{naming.sanitize(name)}"
+        esc = lambda x: _html.escape(str(x or ""), quote=False)
+        nfo = '<?xml version="1.0" encoding="utf-8" standalone="yes"?>\n<tvshow>\n'
+        nfo += f'  <title>{esc(name)}</title>\n'
+        if year:
+            nfo += f'  <year>{year}</year>\n'
+        if overview:
+            nfo += f'  <plot>{esc(overview)}</plot>\n'
+        if tmdb_id:
+            nfo += f'  <uniqueid type="tmdb">{tmdb_id}</uniqueid>\n'
+        if genres:
+            nfo += f'  <genre>{esc("/".join(genres))}</genre>\n'
+        nfo += '</tvshow>\n'
+        ver = json.dumps({"name": name, "spec": spec_label, "score": spec_score,
+                          "updated": now(), "tmdb": tmdb_id}, ensure_ascii=False)
+        script = (f"mkdir -p {q(show_dir)} && "
+                  f"printf '%s\\n' {q(nfo)} > {q(show_dir + '/tvshow.nfo')} && "
+                  f"printf '%s\\n' {q(ver)} > {q(show_dir + '/.version.json')}")
+        exec_script(script, timeout=60)
+    except Exception as exc:
+        log(f"归档信息写入失败: {exc}", "WARN", show_id)
+
+
+def _sync_show_inner(show_id, manual=False, _renewed=False):
+    conn = get_db()
+    show = conn.execute("SELECT * FROM shows WHERE id=?", (show_id,)).fetchone()
+    conn.close()
+    if not show:
+        return {"ok": False, "msg": "不存在"}
+    show = dict(show)
+    rebuild = bool(show.get("needs_rebuild"))
+    with _db_lock:
+        pass
+    try:
+        if show.get("auto") and not show.get("share_id"):
+            resolve_auto(show, show_id)
+            show = dict(show)
+        show["storage_id"] = _ensure_storage(show)
+        # 转存模式：同步前先增量转存分享里新上传的剧集（否则分享更新后永远停在旧集数）
+        if ((show.get("mode") or "").lower() == "transfer" and show.get("platform") == "quark"
+                and show.get("share_id") and show.get("dest_fid")):
+            try:
+                _ck = (alist.credentials() or {}).get("quark_cookie")
+                if _ck:
+                    quark.transfer_share(_ck, show["share_id"], show["name"],
+                                         dest_fid=show["dest_fid"],
+                                         on_log=lambda m: log(m, "INFO", show_id))
+                    alist.refresh(show["mount_path"])
+            except Exception as exc:
+                log(f"增量转存失败（继续用已有文件）: {exc}", "WARN", show_id)
+        log(f"开始扫描 {show['mount_path']}", "INFO", show_id)
+        mode = show.get("mode") or "share"
+        try:
+            files = alist.walk(show["mount_path"], deadline=240 if mode == "share" else 420)
+        except Exception as exc:
+            if mode == "share" and show.get("platform") == "quark":
+                log(f"分享直挂扫描失败（{exc}），改为转存到自己网盘", "WARN", show_id)
+                _try_transfer(show, show_id)
+                files = alist.walk(show["mount_path"])
+            else:
+                raise
+        def _videos(rows):
+            return [(rel, size) for rel, size in rows
+                    if any(rel.lower().endswith(ext) for ext in naming.VIDEO_EXT)]
+
+        videos = _videos(files)
+        if not videos and mode == "share" and show.get("platform") == "quark":
+            # 夸克分享直挂（QuarkShare 驱动）在部分分享上列目录会超时/返回空，
+            # 此时自动改为转存到自己网盘再用 Quark 驱动挂载。
+            log("直挂未读到视频文件，改为转存到自己网盘", "WARN", show_id)
+            _try_transfer(show, show_id)
+            files = alist.walk(show["mount_path"])
+            videos = _videos(files)
+        if not videos:
+            raise ShareEmpty("分享里没有视频文件：夸克返回 0 个文件，可能已失效、内容被删或链接不是这个分享")
+        kind = show.get("kind") or "tv"
+        items = []
+        if kind == "movie" or len(videos) == 1:
+            videos.sort(key=lambda x: x[1], reverse=True)
+            year = None
+            try:
+                year, _ov = metadata.movie_info(show["name"])
+            except Exception:
+                pass
+            rel = naming.movie_relpath(show["name"], videos[0][0], year)
+            items.append((rel, make_url(show["mount_path"], videos[0][0])))
+            ep_count = 1
+            kind = "movie"
+        else:
+            parsed = naming.parse_files(show["name"], videos)
+            if not parsed:
+                raise RuntimeError("无法识别集数")
+            # 同一视频只保留一集：不同文件名（4k/点分日期等写法）指向同一 URL 时去重
+            _seen_urls = set()
+            _uniq = []
+            for _it in parsed:
+                _u = make_url(show["mount_path"], _it[3])
+                if _u in _seen_urls:
+                    continue
+                _seen_urls.add(_u)
+                _uniq.append(_it)
+            if len(_uniq) != len(parsed):
+                log(f"同源视频去重：{len(parsed)} -> {len(_uniq)}", "INFO", show_id)
+            parsed = _uniq
+            # 沿用磁盘上已有文件路径（tidy 改成 TMDB 标题后，避免下次同步又写回源文件名）
+            existing = {}
+            try:
+                if rebuild:
+                    raise RuntimeError("source changed, rebuild paths")
+                _root = f"{LIB_ROOT}/{naming.sanitize(show['name'])}"
+                _code, _out, _err = exec_script(
+                    f"find {q(_root)} -name '*.strm' 2>/dev/null | head -5000", timeout=60)
+                for _line in (_out or "").splitlines():
+                    _m = re.search(r"S(\d{2,3})E(\d{1,4})", _line, re.I)
+                    if _m and _line.startswith(LIB_ROOT + "/"):
+                        existing.setdefault(
+                            (int(_m.group(1)), int(_m.group(2))),
+                            _line[len(LIB_ROOT) + 1:])
+            except Exception:
+                existing = {}
+            for season, ep, title, rel, _size in parsed:
+                target = existing.get((season, ep)) or naming.tv_relpath(show["name"], season, ep, title)
+                items.append((target, make_url(show["mount_path"], rel)))
+            ep_count = len(parsed)
+            _save_season_labels(show_id, naming._parallel_season_map(videos))
+        written = write_strm(items, show_id, overwrite=rebuild)
+        cleanup_stale(show["name"], [rel for rel, _ in items], show_id)
+        try:
+            alist.refresh_deep(show["mount_path"])
+        except Exception as exc:
+            log(f"刷新网盘缓存失败: {exc}", "WARN", show_id)
+        emby_id = show.get("emby_id")
+        series = None
+        try:
+            series = emby.find_series(show["name"])
+        except Exception as exc:
+            log(f"Emby 查询失败: {exc}", "WARN", show_id)
+        if series:
+            emby_id = series["Id"]
+            try:
+                emby.refresh_series(emby_id)
+            except Exception as exc:
+                log(f"Emby 刷新失败: {exc}", "WARN", show_id)
+            threading.Thread(target=_enrich_after, args=(emby_id, show["name"]), daemon=True).start()
+            threading.Thread(target=_labels_bg, args=(show_id, emby_id), daemon=True).start()
+        spec_score, _spec_obj, spec_label = quality.best_of([rel for rel, _s in videos])
+        msg = f"共 {ep_count} 集，本次新写入 {written}（{spec_label}）"
+        conn = get_db()
+        conn.execute("UPDATE shows SET last_sync=?, last_msg=?, ep_count=?, emby_id=?, kind=?, "
+                     "spec=?, score=?, files=?, needs_rebuild=0 WHERE id=?",
+                     (now(), msg, ep_count, emby_id, kind, spec_label, spec_score,
+                      json.dumps([i[0] for i in items], ensure_ascii=False)[:200000], show_id))
+        conn.commit()
+        conn.close()
+        log(f"{show['name']}: {msg}", "OK", show_id)
+        threading.Thread(target=_archive_bg, args=(show_id, show["name"], spec_label, spec_score, kind),
+                         daemon=True).start()
+        if show.get("tidy"):
+            # 同步后总是整理：即使本轮 0 新增，也能把历史遗留的不规范命名统一
+            threading.Thread(target=_tidy_bg, args=(show_id,), daemon=True).start()
+        return {"ok": True, "msg": msg, "count": ep_count, "written": written}
+    except Exception as exc:
+        log(f"{show['name']} 同步失败: {exc}", "ERROR", show_id)
+        log(traceback.format_exc(), "ERROR", show_id)
+        auto_fail = isinstance(exc, ShareEmpty) and str(exc).startswith("自动订阅")
+        if show.get("auto") and not _renewed and not auto_fail:
+            try:
+                log(f"同步失败，自动订阅尝试换源：{exc}", "WARN", show_id)
+                resolve_auto(dict(show), show_id)
+                return _sync_show_inner(show_id, manual, _renewed=True)
+            except Exception as exc2:
+                log(f"换源仍失败：{exc2}", "ERROR", show_id)
+        disabled = isinstance(exc, ShareEmpty) or str(exc).startswith("分享")
+        conn = get_db()
+        if disabled:
+            conn.execute("UPDATE shows SET last_sync=?, last_msg=?, enabled=0 WHERE id=?",
+                         (now(), f"失败: {exc}（已暂停，修正链接后手动启用）"[:500], show_id))
+        else:
+            conn.execute("UPDATE shows SET last_sync=?, last_msg=? WHERE id=?",
+                         (now(), f"失败: {exc}"[:500], show_id))
+        conn.commit()
+        conn.close()
+        if disabled:
+            log("该分享无法读取，已暂停这条追剧（修正链接后重新启用即可）", "WARN", show_id)
+        return {"ok": False, "msg": str(exc)}
+
+
+def sync_show(show_id, manual=False):
+    """单实例同步入口：全局串行 + 立即写心跳，避免失败后 30s 一次重试。"""
+    if not _show_lock.acquire(blocking=False):
+        return {"ok": False, "msg": "已有同步在跑"}
+    try:
+        _state["running"] = True
+        _state["current"] = str(show_id)
+        conn = get_db()
+        conn.execute("UPDATE shows SET last_sync=? WHERE id=?", (now(), show_id))
+        conn.commit()
+        conn.close()
+        return _sync_show_inner(show_id, manual)
+    finally:
+        _state["running"] = False
+        _state["current"] = ""
+        _show_lock.release()
+
+
+def run_all():
+    if not _lock.acquire(blocking=False):
+        return {"ok": False, "msg": "已有同步在跑"}
+    try:
+        _state["running"] = True
+        conn = get_db()
+        rows = conn.execute("SELECT id FROM shows WHERE enabled=1").fetchall()
+        conn.close()
+        for row in rows:
+            _state["current"] = str(row["id"])
+            sync_show(row["id"])
+        _state["last"] = now()
+        return {"ok": True, "count": len(rows)}
+    finally:
+        _state["running"] = False
+        _state["current"] = ""
+        _lock.release()
+
+
+def scheduler_loop():
+    while True:
+        time.sleep(30)
+        try:
+            conn = get_db()
+            rows = conn.execute("SELECT id,last_sync,interval_min FROM shows WHERE enabled=1").fetchall()
+            conn.close()
+            if rows and not _state["running"]:
+                now_dt = datetime.now(CN_TZ).replace(tzinfo=None)
+                due = []
+                for r in rows:
+                    iv = int(r["interval_min"] or 10)
+                    if not r["last_sync"]:
+                        due.append(r["id"])
+                        continue
+                    try:
+                        last = datetime.strptime(r["last_sync"], "%Y-%m-%d %H:%M:%S")
+                    except ValueError:
+                        last = None
+                    if last is None or (now_dt - last) >= timedelta(minutes=iv):
+                        due.append(r["id"])
+                if due:
+                    threading.Thread(target=sync_show, args=(due[0],), daemon=True).start()
+                    time.sleep(5)
+        except Exception:
+            time.sleep(30)
+
+
+# ---------------------------------------------------------------- 路由
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/api/shows", methods=["GET"])
+def api_shows():
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute("SELECT * FROM shows ORDER BY id DESC").fetchall()]
+    conn.close()
+    for r in rows:
+        r.pop("files", None)
+        r["share_url"] = share_url(r.get("platform"), r.get("share_id"), r.get("share_pwd"))
+    return jsonify({"shows": rows, "state": _state})
+
+
+@app.route("/api/shows", methods=["POST"])
+def api_add():
+    data = request.get_json(silent=True) or {}
+    name = (data.get("name") or "").strip()
+    url = (data.get("url") or "").strip()
+    pwd = (data.get("pwd") or "").strip()
+    kind = data.get("kind") or "tv"
+    try:
+        interval = max(1, min(1440, int(data.get("interval_min") or 10)))
+    except (TypeError, ValueError):
+        interval = 10
+    auto = bool(data.get("auto"))
+    if not name:
+        return jsonify({"ok": False, "msg": "名称要填"}), 400
+    if not auto and not url:
+        return jsonify({"ok": False, "msg": "名称和链接都要填"}), 400
+    if auto:
+        conn = get_db()
+        cur = conn.execute(
+            "INSERT INTO shows (name, platform, share_id, share_pwd, mount_path, kind, "
+            "enabled, interval_min, created_at, auto, search_kw, tidy) VALUES (?,?,?,?,?,?,1,?,?,1,?,1)",
+            (name, "", "", "", f"{SHARE_ROOT}/{naming.sanitize(name)}", kind, interval, now(), name))
+        sid = cur.lastrowid
+        conn.commit()
+        conn.close()
+        log(f"新增自动订阅「{name}」（按名称搜索网盘资源）", "INFO", sid)
+        threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+        return jsonify({"ok": True, "id": sid})
+    platform, share_id, pwd2 = parse_share_url(url, pwd)
+    if not share_id:
+        return jsonify({"ok": False, "msg": "无法识别分享链接"}), 400
+    if platform == "quark":
+        ok, title, count, err = quark.probe_share(share_id, pwd or pwd2)
+        if not ok:
+            return jsonify({"ok": False, "msg": err}), 400
+        if count == 0:
+            return jsonify({"ok": False, "msg": "这个分享里没有文件（可能已失效、内容被删或链接不对），请确认后重试"}), 400
+    mount_path = f"{SHARE_ROOT}/{naming.sanitize(name)}"
+    conn = get_db()
+    cur = conn.execute(
+        "INSERT INTO shows (name, platform, share_id, share_pwd, mount_path, kind, "
+        "enabled, interval_min, created_at, tidy) VALUES (?,?,?,?,?,?,1,?,?,1)",
+        (name, platform, share_id, pwd or pwd2, mount_path, kind, interval, now()))
+    sid = cur.lastrowid
+    conn.commit()
+    conn.close()
+    log(f"新增追剧「{name}」({platform}) {url}", "INFO", sid)
+    threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+    return jsonify({"ok": True, "id": sid})
+
+
+@app.route("/api/shows/<int:sid>/interval", methods=["POST"])
+def api_interval(sid):
+    data = request.get_json(silent=True) or {}
+    try:
+        interval = max(1, min(1440, int(data.get("interval_min") or 10)))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "间隔需为整数分钟"}), 400
+    conn = get_db()
+    cur = conn.execute("UPDATE shows SET interval_min=? WHERE id=?", (interval, sid))
+    conn.commit()
+    conn.close()
+    if cur.rowcount == 0:
+        return jsonify({"ok": False, "msg": "没有这部剧"}), 404
+    log(f"同步间隔改为 {interval} 分钟", "INFO", sid)
+    return jsonify({"ok": True, "interval_min": interval})
+
+
+@app.route("/api/shows/<int:sid>/sync", methods=["POST"])
+def api_sync_one(sid):
+    threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/shows/<int:sid>", methods=["DELETE"])
+def api_del(sid):
+    """彻底删除：Emby 剧集条目 + 磁盘 strm 目录 + Alist 挂载 + 数据库记录。"""
+    conn = get_db()
+    show = conn.execute("SELECT * FROM shows WHERE id=?", (sid,)).fetchone()
+    conn.close()
+    if not show:
+        return jsonify({"ok": False, "msg": "不存在"}), 404
+    show = dict(show)
+    name = show.get("name") or ""
+    target = f"{LIB_ROOT}/{naming.sanitize(name)}"
+    done = []
+    # 1) Emby 条目：删除条目时 Emby 会连带删掉该剧目录下的 strm/nfo
+    eid = show.get("emby_id")
+    if not eid:
+        try:
+            found = emby.find_series(name)
+            eid = (found or {}).get("Id")
+        except Exception:
+            eid = None
+    if eid:
+        try:
+            emby.delete_item(eid)
+            done.append("Emby 剧集")
+        except Exception as exc:
+            log(f"删除 Emby 条目 {eid} 失败: {exc}", "WARN", sid)
+    # 2) 兜底清掉残留目录（Emby 没索引到、或条目已不存在时）
+    try:
+        exec_script(f"rm -rf {q(target)}; [ -e {q(target)} ] && echo LEFT || echo GONE",
+                    timeout=120)
+        done.append("strm 目录")
+    except Exception as exc:
+        log(f"删除目录 {target} 失败: {exc}", "WARN", sid)
+    # 3) Alist 挂载
+    if show.get("storage_id"):
+        try:
+            alist.delete_storage(show["storage_id"])
+            done.append("Alist 挂载")
+        except Exception as exc:
+            log(f"删除挂载 {show['storage_id']} 失败: {exc}", "WARN", sid)
+    # 4) 记录
+    conn = get_db()
+    conn.execute("DELETE FROM shows WHERE id=?", (sid,))
+    conn.commit()
+    conn.close()
+    log(f"已彻底删除追剧「{name}」({'+'.join(done) or '无外部资源'})", "INFO", sid)
+    return jsonify({"ok": True, "removed": done})
+
+
+@app.route("/api/shows/<int:sid>/renew", methods=["POST"])
+def api_renew(sid):
+    conn = get_db()
+    show = conn.execute("SELECT * FROM shows WHERE id=?", (sid,)).fetchone()
+    conn.close()
+    if not show:
+        return jsonify({"ok": False, "msg": "不存在"}), 404
+    show = dict(show)
+    try:
+        if not show.get("share_id"):
+            resolve_auto(show, sid)
+        else:
+            changed = optimize_auto(show, sid, force=True)
+            if not changed and not show.get("share_id"):
+                resolve_auto(show, sid)
+    except Exception as exc:
+        return jsonify({"ok": False, "msg": str(exc)}), 400
+    threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+    return jsonify({"ok": True, "platform": show["platform"], "share_id": show["share_id"]})
+
+
+def _tidy_bg(show_id):
+    try:
+        conn = get_db()
+        row = conn.execute("SELECT * FROM shows WHERE id=?", (show_id,)).fetchone()
+        conn.close()
+        if not row:
+            return
+        st = tidy.tidy_show(dict(row), LIB_ROOT, log=lambda m: log(m, "INFO", show_id))
+        log(f"名称整理完成：重命名 {st.get('renamed', 0)} / 跳过 {st.get('skipped', 0)}", "OK", show_id)
+    except Exception as exc:
+        log(f"名称整理失败: {exc}", "WARN", show_id)
+
+
+@app.route("/api/shows/<int:sid>/tidy", methods=["POST"])
+def api_tidy(sid):
+    conn = get_db()
+    row = conn.execute("SELECT * FROM shows WHERE id=?", (sid,)).fetchone()
+    conn.close()
+    if not row:
+        return jsonify({"ok": False, "error": "不存在"}), 404
+    log("开始整理每集名称（TMDB + 目录结构）…", "INFO", sid)
+    threading.Thread(target=_tidy_bg, args=(sid,), daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/shows/<int:sid>/edit", methods=["POST"])
+def api_edit(sid):
+    """编辑：名称/自动订阅/分享链接/间隔。"""
+    body = request.get_json(silent=True) or {}
+    conn = get_db()
+    row = conn.execute("SELECT * FROM shows WHERE id=?", (sid,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"ok": False, "error": "不存在"}), 404
+    show = dict(row)
+    conn.close()
+    old_name = show.get("name")
+    name = (body.get("name") or "").strip()
+    auto_on = bool(body.get("auto")) if body.get("auto") is not None else bool(show.get("auto"))
+    url = (body.get("url") or "").strip()
+    pwd = (body.get("pwd") or "").strip()
+    updates = {}
+    if body.get("interval_min") is not None:
+        try:
+            iv = int(body.get("interval_min"))
+        except Exception:
+            return jsonify({"ok": False, "error": "间隔必须是数字"}), 400
+        if not 1 <= iv <= 1440:
+            return jsonify({"ok": False, "error": "间隔需在 1-1440 分钟"}), 400
+        updates["interval_min"] = iv
+    if body.get("auto") is not None:
+        updates["auto"] = 1 if auto_on else 0
+    if body.get("tidy") is not None:
+        updates["tidy"] = 1 if body.get("tidy") else 0
+    if name and name != show.get("name"):
+        updates["name"] = name
+    if auto_on and (name or show.get("search_kw")):
+        updates["search_kw"] = name or show.get("search_kw")
+    if updates:
+        sets = ",".join(f"{k}=?" for k in updates)
+        conn = get_db()
+        conn.execute(f"UPDATE shows SET {sets} WHERE id=?", list(updates.values()) + [sid])
+        conn.commit()
+        conn.close()
+    log(f"已保存修改：{'、'.join(f'{k}={v}' for k, v in updates.items()) or '无变化'}", "INFO", sid)
+    conn = get_db()
+    show = dict(conn.execute("SELECT * FROM shows WHERE id=?", (sid,)).fetchone())
+    conn.close()
+    threading.Thread(target=_edit_apply, args=(sid, show, url, pwd, auto_on, old_name), daemon=True).start()
+    return jsonify({"ok": True, "auto": auto_on})
+
+
+def _migrate_show_dir(old_name, new_name, sid):
+    """改名时把旧媒体目录迁到新名字，避免同一部剧留下两份目录/两个 Emby 条目。"""
+    old_dir = f"{LIB_ROOT}/{naming.sanitize(old_name)}"
+    new_dir = f"{LIB_ROOT}/{naming.sanitize(new_name)}"
+    if old_dir == new_dir:
+        return None
+    script = (
+        "if [ -d {old} ]; then "
+        " if [ -e {new} ]; then cp -a {old}/. {new}/ && rm -rf {old} && echo MERGED; "
+        " else mv {old} {new} && echo MOVED; fi; "
+        "else echo NO_OLD; fi"
+    ).format(old=q(old_dir), new=q(new_dir))
+    code, out, err = exec_script(script, timeout=180)
+    tag = ((out or "").strip().splitlines() or [""])[-1]
+    if tag in ("MOVED", "MERGED"):
+        log(f"改名迁移目录：{old_name} → {new_name}（{tag}）", "INFO", sid)
+        return tag
+    if tag == "NO_OLD":
+        return None
+    log(f"改名迁移目录失败(exit {code}): {(err or out or '')[:200]}", "WARN", sid)
+    return None
+
+
+def _emby_migrate_path(old_rel, new_rel, name, sid):
+    """改名迁移后让 Emby 跟着换目录：通知更新、扫描追剧库、按目录找到新剧并刷新。"""
+    root = LIB_PATH.rstrip("/")
+    old_emby = f"{root}/{old_rel}"
+    new_emby = f"{root}/{new_rel}"
+    try:
+        emby.api("/Library/Media/Updated", "POST", {"Updates": [
+            {"Path": old_emby, "UpdateType": "Deleted"},
+            {"Path": new_emby, "UpdateType": "Created"}]})
+    except Exception as exc:
+        log(f"通知 Emby 媒体更新失败: {exc}", "WARN", sid)
+    lib_id = None
+    try:
+        for f in emby.api("/Library/VirtualFolders"):
+            locs = [str(x).rstrip("/") for x in (f.get("Locations") or [])]
+            if root in locs:
+                lib_id = f.get("ItemId")
+                break
+        if lib_id:
+            emby.api(f"/Items/{lib_id}/Refresh?Recursive=true"
+                     f"&MetadataRefreshMode=Default&ImageRefreshMode=Default", "POST")
+    except Exception as exc:
+        log(f"触发 Emby 追剧库扫描失败: {exc}", "WARN", sid)
+    target = new_emby.rstrip("/")
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        series = None
+        try:
+            if lib_id:
+                res = emby.api(f"/Items?ParentId={lib_id}&Recursive=true"
+                               f"&IncludeItemTypes=Series&Fields=Path&Limit=300")
+                for it in res.get("Items", []):
+                    if (it.get("Path") or "").rstrip("/") == target:
+                        series = it
+                        break
+        except Exception:
+            series = None
+        if series:
+            try:
+                emby.refresh_series(series["Id"])
+            except Exception as exc:
+                log(f"Emby 刷新失败: {exc}", "WARN", sid)
+            conn = get_db()
+            conn.execute("UPDATE shows SET emby_id=? WHERE id=?", (series["Id"], sid))
+            conn.commit()
+            conn.close()
+            log(f"Emby 已切到新目录 {new_rel}", "INFO", sid)
+            return series
+        time.sleep(3)
+    log("Emby 尚未扫到新目录，库扫描完成后会自动修正", "WARN", sid)
+    return None
+
+
+def _edit_apply(sid, show, url, pwd, auto_on, old_name=None):
+    try:
+        renamed = bool(old_name) and naming.sanitize(old_name) != naming.sanitize(show["name"])
+        if renamed and _migrate_show_dir(old_name, show["name"], sid):
+            conn = get_db()
+            conn.execute("UPDATE shows SET needs_rebuild=1 WHERE id=?", (sid,))
+            conn.commit()
+            row = conn.execute("SELECT spec,score,kind FROM shows WHERE id=?", (sid,)).fetchone()
+            conn.close()
+            # 先按新名字重写 tvshow.nfo/.version.json，Emby 扫描时才会建出正确名字的剧
+            _archive_bg(sid, show["name"], (row["spec"] if row else "未知") or "未知",
+                        (row["score"] if row else 0) or 0, (row["kind"] if row else "tv") or "tv")
+            _emby_migrate_path(naming.sanitize(old_name), naming.sanitize(show["name"]),
+                               show["name"], sid)
+        if url:
+            p, s_, pw = parse_share_url(url, pwd)
+            if not s_:
+                raise RuntimeError("链接格式不对")
+            _switch_source(show, p, s_, pw or pwd, sid)
+            log(f"编辑：已切换分享 {s_}", "INFO", sid)
+        elif auto_on and not show.get("share_id"):
+            resolve_auto(show, sid)
+        sync_show(sid)
+    except Exception as exc:
+        log(f"编辑后同步失败: {exc}", "WARN", sid)
+
+
+@app.route("/api/shows/<int:sid>/toggle", methods=["POST"])
+def api_toggle(sid):
+    conn = get_db()
+    conn.execute("UPDATE shows SET enabled = 1 - enabled WHERE id=?", (sid,))
+    conn.commit()
+    row = conn.execute("SELECT enabled FROM shows WHERE id=?", (sid,)).fetchone()
+    conn.close()
+    return jsonify({"ok": True, "enabled": row["enabled"] if row else 0})
+
+
+@app.route("/api/sync", methods=["POST"])
+def api_sync_all():
+    threading.Thread(target=run_all, daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/search")
+def api_search():
+    kw = (request.args.get("kw") or "").strip()
+    if not kw:
+        return jsonify({"ok": False, "msg": "请输入关键词"}), 400
+    types = request.args.get("types") or "quark,aliyun,115"
+    try:
+        data = pansou_search(kw, types)
+    except Exception as exc:
+        return jsonify({"ok": False, "msg": str(exc)}), 502
+    out = {}
+    for cloud, items in data["results"].items():
+        out[cloud] = [{
+            "url": it.get("url"), "note": it.get("note") or "",
+            "password": it.get("password") or "",
+            "datetime": (it.get("datetime") or "")[:10],
+            "source": it.get("source") or "",
+        } for it in items]
+    return jsonify({"ok": True, "total": data["total"], "results": out})
+
+
+@app.route("/api/logs")
+def api_logs():
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM logs ORDER BY id DESC LIMIT 200").fetchall()]
+    conn.close()
+    return jsonify({"logs": rows})
+
+
+@app.route("/api/status")
+def api_status():
+    conn = get_db()
+    total = conn.execute("SELECT COUNT(*) c FROM shows").fetchone()["c"]
+    enabled = conn.execute("SELECT COUNT(*) c FROM shows WHERE enabled=1").fetchone()["c"]
+    conn.close()
+    return jsonify({"total": total, "enabled": enabled, "state": _state,
+                    "time": now()})
+
+
+
+def _enrich_after(emby_id, name):
+    """新剧入库后补 TMDB 元数据（后台、best-effort）。"""
+    try:
+        token, uid = enrich.login()
+        if not token:
+            return
+        meta = enrich.M.EmbyMeta(token=token, uid=uid)
+        s = meta.get_json(f"/emby/Users/{uid}/Items/{emby_id}", timeout=60) or {}
+        s.setdefault("Name", name)
+        enrich.enrich_one(meta, uid, s, with_episodes=True)
+        log(f"元数据已补全: {name}", "INFO")
+    except Exception as exc:
+        log(f"补元数据失败 {name}: {exc}", "WARN")
+
+
+@app.route("/api/enrich", methods=["POST"])
+def api_enrich():
+    body = request.get_json(silent=True) or {}
+    libs = body.get("libs") or ["5530033", "539213"]
+    limit = int(body.get("limit") or 0)
+    with_eps = bool(body.get("episodes", False))
+    if _state.get("running"):
+        return jsonify({"ok": False, "msg": "同步进行中，稍后再试"}), 409
+    threading.Thread(target=enrich.enrich_library,
+                     kwargs={"lib_ids": libs, "limit": limit, "with_episodes": with_eps},
+                     daemon=True).start()
+    return jsonify({"ok": True, "msg": "已在后台补元数据"})
+
+# ---------------------------------------------------------------- 影视同步（并入原 strm-sync）
+@app.route("/api/folders", methods=["GET"])
+def api_folders():
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute("SELECT * FROM folders ORDER BY id").fetchall()]
+    for r in rows:
+        r["next_sync"] = ""
+        if r["last_sync"]:
+            try:
+                lt = datetime.strptime(r["last_sync"], "%Y-%m-%d %H:%M:%S")
+                r["next_sync"] = (lt + timedelta(minutes=int(r["interval_min"] or 120))
+                                  ).strftime("%m-%d %H:%M")
+            except ValueError:
+                pass
+    conn.close()
+    return jsonify({"folders": rows, "running": folders._state["running"]})
+
+
+@app.route("/api/folders/<int:fid>/sync", methods=["POST"])
+def api_folder_sync(fid):
+    if folders._state["running"]:
+        return jsonify({"ok": False, "msg": "已有影视同步在跑"}), 409
+    threading.Thread(target=folders.run_folder, args=(DB_PATH, fid), daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/folders/sync", methods=["POST"])
+def api_folders_sync():
+    if folders._state["running"]:
+        return jsonify({"ok": False, "msg": "已有影视同步在跑"}), 409
+
+    def runner():
+        conn = get_db()
+        ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM folders WHERE enabled=1 ORDER BY id").fetchall()]
+        conn.close()
+        for fid in ids:
+            folders.run_folder(DB_PATH, fid)
+
+    threading.Thread(target=runner, daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/folders/<int:fid>/toggle", methods=["POST"])
+def api_folder_toggle(fid):
+    body = request.get_json(silent=True) or {}
+    val = 1 if body.get("enabled", True) else 0
+    conn = get_db()
+    conn.execute("UPDATE folders SET enabled=? WHERE id=?", (val, fid))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "enabled": val})
+
+
+@app.route("/api/folders/<int:fid>", methods=["POST"])
+def api_folder_update(fid):
+    """编辑同步目录：alist_path / target_path / library / interval_min / enabled。"""
+    body = request.get_json(silent=True) or {}
+    conn = get_db()
+    row = conn.execute("SELECT * FROM folders WHERE id=?", (fid,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"ok": False, "msg": "目录不存在"}), 404
+    up = {}
+    ap = (body.get("alist_path") or "").strip()
+    if ap:
+        if not ap.startswith("/"):
+            conn.close()
+            return jsonify({"ok": False, "msg": "Alist 目录要以 / 开头"}), 400
+        up["alist_path"] = ap
+    tp = (body.get("target_path") or "").strip()
+    if tp:
+        if not tp.startswith("/"):
+            conn.close()
+            return jsonify({"ok": False, "msg": "目标目录要绝对路径"}), 400
+        up["target_path"] = tp
+    if "library" in body:
+        up["library"] = (body.get("library") or "").strip()
+    if "interval_min" in body:
+        try:
+            iv = int(body.get("interval_min"))
+        except (TypeError, ValueError):
+            conn.close()
+            return jsonify({"ok": False, "msg": "间隔必须是整数分钟"}), 400
+        if not 5 <= iv <= 1440:
+            conn.close()
+            return jsonify({"ok": False, "msg": "间隔范围 5–1440 分钟"}), 400
+        up["interval_min"] = iv
+    if "enabled" in body:
+        up["enabled"] = 1 if body.get("enabled") else 0
+    if up:
+        try:
+            conn.execute("UPDATE folders SET %s WHERE id=?" % ",".join(k + "=?" for k in up),
+                         (*up.values(), fid))
+        except sqlite3.IntegrityError:
+            conn.close()
+            return jsonify({"ok": False, "msg": "该 Alist 目录已存在"}), 409
+        conn.commit()
+    conn.close()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/folders/<int:fid>/delete", methods=["POST"])
+def api_folder_delete(fid):
+    """删除同步目录配置（不动已生成的媒体文件）。"""
+    conn = get_db()
+    row = conn.execute("SELECT * FROM folders WHERE id=?", (fid,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"ok": False, "msg": "目录不存在"}), 404
+    conn.execute("DELETE FROM folders WHERE id=?", (fid,))
+    conn.execute("DELETE FROM folder_snapshots WHERE folder_id=?", (fid,))
+    conn.execute("DELETE FROM folder_logs WHERE folder_id=?", (fid,))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "msg": "已删除同步目录（媒体文件保留）"})
+
+
+@app.route("/api/folders/create", methods=["POST"])
+def api_folder_create():
+    """新增同步目录。"""
+    body = request.get_json(silent=True) or {}
+    ap = (body.get("alist_path") or "").strip()
+    tp = (body.get("target_path") or "").strip()
+    if not ap.startswith("/") or not tp.startswith("/"):
+        return jsonify({"ok": False, "msg": "Alist 目录和目标目录都要绝对路径"}), 400
+    try:
+        iv = int(body.get("interval_min") or 120)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "间隔必须是整数分钟"}), 400
+    conn = get_db()
+    try:
+        cur = conn.execute(
+            "INSERT INTO folders(alist_path,target_path,library,enabled,interval_min,"
+            "last_sync,last_msg,last_new,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (ap, tp, (body.get("library") or "").strip(),
+             1 if body.get("enabled", True) else 0, iv, "", "", 0,
+             datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit()
+        fid = cur.lastrowid
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify({"ok": False, "msg": "该 Alist 目录已存在"}), 409
+    conn.close()
+    return jsonify({"ok": True, "id": fid})
+
+
+@app.route("/api/folders/<int:fid>/interval", methods=["POST"])
+def api_folder_interval(fid):
+    body = request.get_json(silent=True) or {}
+    try:
+        val = int(body.get("interval_min"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "间隔必须是整数分钟"}), 400
+    if not 5 <= val <= 1440:
+        return jsonify({"ok": False, "msg": "间隔范围 5–1440 分钟"}), 400
+    conn = get_db()
+    conn.execute("UPDATE folders SET interval_min=? WHERE id=?", (val, fid))
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "interval_min": val})
+
+
+@app.route("/api/folders/logs", methods=["GET"])
+def api_folder_logs():
+    limit = min(int(request.args.get("limit", 50)), 200)
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM folder_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+    for r in rows:
+        try:
+            r["details"] = json.loads(r["details"] or "[]")
+        except Exception:
+            r["details"] = []
+    conn.close()
+    return jsonify({"logs": rows})
+
+
+@app.route("/pending")
+def pending_page():
+    return render_template("pending.html")
+
+
+@app.route("/api/pending")
+def api_pending():
+    page = max(1, int(request.args.get("page", 1)))
+    size = min(100, max(5, int(request.args.get("size", 30))))
+    conn = get_db()
+    try:
+        data = folders.pending_rows(conn, page, size)
+    finally:
+        conn.close()
+    return jsonify(data)
+
+
+@app.route("/api/pending/rename", methods=["POST"])
+def api_pending_rename():
+    data = request.get_json(silent=True) or {}
+    try:
+        pid = int(data.get("id") or 0)
+    except Exception:
+        pid = 0
+    name = (data.get("name") or "").strip()
+    if not pid or not name:
+        return jsonify({"ok": False, "msg": "参数不完整"}), 400
+    try:
+        return jsonify(folders.restore_pending(DB_PATH, pid, name))
+    except Exception as exc:
+        log(f"未匹配改名同步失败: {exc}", "WARN")
+        return jsonify({"ok": False, "msg": str(exc)}), 500
+
+
+@app.route("/health")
+def health():
+    return jsonify({"status": "ok", "time": now(), "running": _state["running"]})
+
+
+def alist_patch_loop():
+    """每 5 分钟确保 g-box 的 njs 补丁还在（tvbox 会定期重新生成 emby.js）。"""
+    import alist_patch
+    while True:
+        try:
+            res = alist_patch.apply()
+            if res.get("applied"):
+                log("已重新应用 alist 播放地址补丁（按访问域名/IP 生成）", "WARN")
+        except Exception as exc:
+            log(f"alist 补丁检查失败: {exc}", "WARN")
+        time.sleep(300)
+
+
+def bootstrap():
+    init_db()
+    try:
+        conn = get_db()
+        conn.execute("UPDATE folder_logs SET status='failed', finished_at=?, "
+                     "details='[]' WHERE status='running'", (now(),))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+    try:
+        run_shell(f"mkdir -p {q(LIB_ROOT)}", timeout=60)
+    except Exception as exc:
+        log(f"创建目录失败: {exc}", "WARN")
+    if os.environ.get("CHASE_ENABLED", "0") == "1":
+        try:
+            emby.ensure_library(os.environ.get("CHASE_LIBRARY", "追剧"), "tvshows")
+            log("Emby 库「追剧」就绪", "INFO")
+        except Exception as exc:
+            log(f"Emby 库检查失败: {exc}", "WARN")
+    threading.Thread(target=scheduler_loop, daemon=True).start()
+    threading.Thread(target=optimize_loop, daemon=True).start()
+    threading.Thread(target=folders.scheduler_loop, args=(DB_PATH,), daemon=True).start()
+    threading.Thread(target=enrich.enrich_missing_loop, args=(app,), daemon=True).start()
+    log(f"追剧助手启动，库路径 {LIB_PATH}")
+
+
+if __name__ == "__main__":
+    bootstrap()
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5152")),
+            debug=False, threaded=True)

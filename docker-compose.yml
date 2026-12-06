@@ -1,0 +1,17 @@
+services:
+  chase-drama:
+    build: .
+    image: chase-drama:latest
+    container_name: chase-drama
+    restart: unless-stopped
+    ports:
+      - "5152:5152"
+    env_file: .env
+    volumes:
+      - ./data:/data
+      # --- 本地直写模式（WRITE_MODE=local）---
+      # 把媒体根目录挂进来，容器内路径需与 LIBRARY_ROOT 一致：
+      # - /data/media:/volume_img/xiaoya
+      # --- Docker 写模式（WRITE_MODE=docker）---
+      # 通过 Docker API 在 Emby 容器内写文件，需挂载 docker.sock：
+      # - /var/run/docker.sock:/var/run/docker.sock

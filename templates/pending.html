@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>未匹配电影 - 追剧助手</title>
+<style>
+  :root { --bg:#0f1216; --card:#171c22; --line:#262d36; --text:#e6eaf0; --muted:#8b97a6;
+          --accent:#4f8cff; --ok:#3fb37f; --warn:#e0b34a; --err:#e05656; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+  header { display:flex; align-items:center; gap:12px; padding:14px 18px;
+           border-bottom:1px solid var(--line); background:#12171d; position:sticky; top:0; z-index:5; }
+  header h1 { font-size:17px; margin:0; font-weight:600; }
+  header a { color:var(--accent); text-decoration:none; font-size:13px; }
+  main { padding:16px 18px 80px; max-width:1100px; margin:0 auto; }
+  .hint { color:var(--muted); font-size:13px; margin:0 0 12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:6px 12px; }
+  table { width:100%; border-collapse:collapse; }
+  th,td { text-align:left; padding:9px 6px; border-bottom:1px solid var(--line); font-size:13px; vertical-align:top; }
+  th { color:var(--muted); font-weight:500; }
+  input { background:#0e1318; border:1px solid var(--line); color:var(--text);
+          padding:6px 9px; border-radius:7px; font-size:13px; width:100%; min-width:140px; }
+  button { background:#22304a; color:var(--text); border:1px solid #2f4468;
+           padding:6px 12px; border-radius:7px; cursor:pointer; font-size:13px; white-space:nowrap; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .muted { color:var(--muted); }
+  .kind { font-size:12px; padding:1px 8px; border-radius:99px; border:1px solid var(--line); color:var(--muted); }
+  .kind.conflict { color:var(--warn); border-color:#4a3d1a; }
+  .pager { display:flex; gap:10px; align-items:center; justify-content:center; margin:14px 0; }
+  .msg { min-height:20px; font-size:13px; }
+  .ok { color:var(--ok); } .err { color:var(--err); }
+</style>
+</head>
+<body>
+<header>
+  <h1>未匹配电影</h1>
+  <a href="/">← 返回</a>
+</header>
+<main>
+  <p class="hint">这些电影 TMDB 搜不到，没有加入 Emby。改名后点「匹配并同步」，就会写入媒体库并刮削封面简介；仍然搜不到会留在本页。冲突项是「同一文件挂在不同片名下」的可疑条目，已移出 Emby，可改名后重新同步。</p>
+  <div class="card">
+    <table>
+      <thead><tr><th>片名（可改）</th><th>类型</th><th>文件</th><th>操作</th></tr></thead>
+      <tbody id="rows"><tr><td colspan="4" class="muted">加载中…</td></tr></tbody>
+    </table>
+  </div>
+  <div class="pager">
+    <button id="prev" class="ghost">上一页</button>
+    <span id="pinfo" class="muted"></span>
+    <button id="next" class="ghost">下一页</button>
+  </div>
+  <div id="msg" class="msg"></div>
+</main>
+<script>
+let page = 1, size = 30, total = 1;
+const $ = s => document.querySelector(s);
+function esc(s){ return (s||"").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+async function load(p){
+  page = p;
+  const r = await fetch(`/api/pending?page=${page}&size=${size}`);
+  const d = await r.json();
+  total = d.total;
+  const rows = d.items.map(it => `
+    <tr data-id="${it.id}">
+      <td><input class="name" value="${esc(it.name)}"></td>
+      <td><span class="kind ${it.kind==='conflict'?'conflict':''}">${it.kind==='conflict'?'冲突':'未匹配'}</span></td>
+      <td class="muted">${it.nfiles} 个文件</td>
+      <td><button class="primary go">匹配并同步</button></td>
+    </tr>`);
+  $("#rows").innerHTML = rows.join("") || '<tr><td colspan="4" class="muted">没有待处理条目 🎉</td></tr>';
+  const pages = Math.max(1, Math.ceil(total / size));
+  $("#pinfo").textContent = `第 ${page} / ${pages} 页 · 共 ${total} 条`;
+  $("#prev").disabled = page <= 1;
+  $("#next").disabled = page >= pages;
+  document.querySelectorAll("button.go").forEach(b => b.onclick = () => go(b));
+}
+async function go(btn){
+  const tr = btn.closest("tr");
+  const id = tr.dataset.id;
+  const name = tr.querySelector("input.name").value.trim();
+  if (!name) return;
+  btn.disabled = true; btn.textContent = "匹配中…";
+  try {
+    const r = await fetch("/api/pending/rename", {method:"POST",
+      headers:{"Content-Type":"application/json"}, body: JSON.stringify({id, name})});
+    const d = await r.json();
+    $("#msg").className = "msg " + (d.ok ? "ok" : "err");
+    $("#msg").textContent = d.msg || (d.ok ? "完成" : "失败");
+    if (d.ok) setTimeout(() => load(page), 800);
+  } catch (e) {
+    $("#msg").className = "msg err"; $("#msg").textContent = "请求失败: " + e;
+  } finally {
+    btn.disabled = false; btn.textContent = "匹配并同步";
+  }
+}
+$("#prev").onclick = () => load(Math.max(1, page-1));
+$("#next").onclick = () => load(page+1);
+load(1);
+</script>
+</body>
+</html>
