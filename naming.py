@@ -255,16 +255,15 @@ def parse_files(show_name: str, files):
             main.append((season, got[0], title_of(fname), rel, size))
         else:
             unknown.append((season, rel, size))
-    # 特辑：同名去重（保留最大文件），按名字自然排序编号
+    # 特辑：同名去重（画质高优先、画质相近再比大小），按名字自然排序编号
     best_sp = {}
     for norm, title, rel, size in special:
-        cur = best_sp.get(norm)
-        if cur is None or size > cur[3]:
-            best_sp[norm] = (0, 0, title, size, rel)
+        item = (0, 0, title, rel, size)
+        best_sp[norm] = _better_item(best_sp.get(norm), item)
     parsed = list(main)
     for i, (norm, item) in enumerate(
             sorted(best_sp.items(), key=lambda kv: natural_key(_special_key(kv[1][2]))), 1):
-        parsed.append((0, i, item[2], item[4], item[3]))
+        parsed.append((0, i, item[2], item[3], item[4]))
     # 未知集号：按季分组，按名字自然排序接在各季最大集号之后
     unknown.sort(key=lambda x: (x[0], natural_key(x[1])))
     max_ep = {}
@@ -274,13 +273,33 @@ def parse_files(show_name: str, files):
         max_ep[season] = max_ep.get(season, 0) + 1
         parsed.append((season, max_ep[season],
                        title_of(rel.rsplit("/", 1)[-1]), rel, size))
-    # 同季同集去重，取最大文件
+    # 同季同集去重：优先更高画质（分辨率/编码），画质相近再取更大文件
     best = {}
     for item in parsed:
         key = (item[0], item[1])
-        if key not in best or item[4] > best[key][4]:
-            best[key] = item
+        best[key] = _better_item(best.get(key), item)
     return sorted(best.values(), key=lambda x: (x[0], x[1]))
+
+
+def _better_item(cur, item):
+    """同集/同名多个候选比较：文件大 10% 以上优先（用户偏好更大的），
+    大小相近时再比画质分。"""
+    if cur is None:
+        return item
+    if item[4] > cur[4] * 1.1:
+        return item
+    if cur[4] > item[4] * 1.1:
+        return cur
+    try:
+        import quality as _q
+        cs, ns = _q.score(_q.parse(cur[3])), _q.score(_q.parse(item[3]))
+        if ns > cs + 50:
+            return item
+        if cs > ns + 50:
+            return cur
+    except Exception:
+        pass
+    return item if item[4] > cur[4] else cur
 
 
 def natural_key(text: str):

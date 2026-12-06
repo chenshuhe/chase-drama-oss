@@ -22,7 +22,7 @@ import metadata
 import tidy
 import quality
 from core import (Alist, Emby, LIB_PATH, LIB_ROOT, MOUNT_ROOT, SHARE_ROOT,
-                  STREAM_BASE, detect_platform, exec_script, run_shell, pansou_search,
+                  STREAM_BASE, detect_platform, exec_script, pansou_search,
                   parse_share_url, share_url)
 
 DB_PATH = os.environ.get("DB_PATH", "/app/chase.db")
@@ -131,7 +131,22 @@ def now():
 
 # ---------------------------------------------------------------- 同步核心
 def write_strm(items, show_id=None, overwrite=False):
-    """items: [(target_relpath, url)]，返回写入条数。overwrite=True 时强制覆盖已有文件。"""
+    """items: [(target_relpath, url)] 或 [(target_relpath, url, True)]。
+
+    第三项为 True 表示这一条强制覆盖（用于清晰度更高版本的自动替换）；
+    返回写入条数。overwrite=True 时整批强制覆盖。
+    """
+    forced = [(it[0], it[1]) for it in items if len(it) > 2 and it[2]]
+    normal = [(it[0], it[1]) for it in items if not (len(it) > 2 and it[2])]
+    written = 0
+    if forced:
+        written += _write_strm_batch(forced, show_id, True)
+    if normal:
+        written += _write_strm_batch(normal, show_id, overwrite)
+    return written
+
+
+def _write_strm_batch(items, show_id=None, overwrite=False):
     if not items:
         return 0
     written = 0
@@ -187,6 +202,26 @@ def cleanup_stale(show_name, keep_rels, show_id=None):
     exec_script("\n".join(f"rm -f {q(p)}" for p in stale), timeout=180)
     log(f"清理残留 strm {len(stale)} 个", "INFO", show_id)
     return len(stale)
+
+
+def _clearer_version(new_rel, new_size, old_url, old_size):
+    """新文件是否比旧文件更清晰：先看文件大小（用户偏好大的），大小相差 <10% 再看画质。"""
+    if old_size:
+        if new_size > old_size * 1.1:
+            return True
+        if new_size < old_size * 0.9:
+            return False
+    try:
+        new_score = quality.score(quality.parse(new_rel))
+        old_name = urllib.parse.unquote(os.path.basename(old_url or ""))
+        old_score = quality.score(quality.parse(old_name))
+    except Exception:
+        new_score = old_score = 0
+    if new_score > old_score + 50:
+        return True
+    if old_score > new_score + 50:
+        return False
+    return bool(old_size) and new_size > old_size * 1.02
 
 
 def make_url(mount_path, rel):
@@ -326,7 +361,7 @@ def _strip_book(name):
 
 def _probe_media_ok(mount_path: str, rel: str):
     """抽查新源里的文件是否真是可播视频：拒绝 PNG 头假 MP4、HTML 错误页、非 206 响应。"""
-    url = (STREAM_BASE + "/" + urllib.parse.quote(mount_path.strip("/"))
+    url = ("http://127.0.0.1:5678/d/" + urllib.parse.quote(mount_path.strip("/"))
            + "/" + urllib.parse.quote(str(rel).strip("/")))
     req = urllib.request.Request(url, headers={"Range": "bytes=0-63"})
     try:
@@ -491,12 +526,15 @@ def _cand_info(show_name, platform, share_id, pwd):
         return None
     rows = [(v.get("path") or "", int(v.get("size") or 0)) for v in videos]
     try:
-        eps = len(naming.parse_files(show_name, rows) or [])
+        parsed = naming.parse_files(show_name, rows) or []
+        eps = len(parsed)
     except Exception:
-        eps = 0
+        parsed, eps = [], 0
     ts = max(int(v.get("ts") or 0) for v in videos)
     sc, _sp, lab = quality.best_of([p for p, _s in rows])
-    return {"eps": eps, "ts": ts, "score": sc, "spec": lab}
+    _sizes = sorted(int(it[4]) for it in parsed if len(it) > 4) or [s for _p, s in rows if s]
+    med = _sizes[len(_sizes) // 2] if _sizes else 0
+    return {"eps": eps, "ts": ts, "score": sc, "spec": lab, "med": med}
 
 
 def _fmt_ts(ts):
@@ -541,7 +579,14 @@ def optimize_auto(show, show_id=None, force=False):
     if not found:
         log("选优：没有可用的候选源", "WARN", show_id)
         return False
-    best = max(found, key=lambda c: (c.get("score") or 0, c["ts"]))
+    def _eff(c):
+        """标注画质 + 实测体积：标注 4K 但单集中位体积 <0.8G 的当作假高清扣分。"""
+        sc = c.get("score") or 0
+        med = c.get("med") or 0
+        if (c.get("eps") or 0) >= 5 and med and med < 0.8 * 1024 ** 3:
+            sc -= 200
+        return sc
+    best = max(found, key=lambda c: (_eff(c), c["ts"]))
     name = show.get("name") or ""
     cur = _cand_info(name, show.get("platform"), show.get("share_id") or "", "")
     cur_ts = (cur or {}).get("ts") or 0
@@ -549,6 +594,8 @@ def optimize_auto(show, show_id=None, force=False):
     cur_spec = (cur or {}).get("spec") or show.get("spec") or "未知"
     cur_eps = (cur or {}).get("eps") or int(show.get("ep_count") or 0)
     best_score = best.get("score") or 0
+    cur_med = (cur or {}).get("med") or 0
+    best_med = best.get("med") or 0
     same = (best["platform"] == show.get("platform") and best["share_id"] == show.get("share_id"))
     if same:
         log(f"选优：当前源最优/最新（{cur_spec}，{_fmt_ts(best['ts'])}）", "INFO", show_id)
@@ -556,21 +603,36 @@ def optimize_auto(show, show_id=None, force=False):
     reason = ""
     if force:
         reason = "手动换源"
-    elif best_score >= cur_score + 120:
+    elif _eff(best) >= _eff({"score": cur_score, "med": cur_med, "eps": cur_eps}) + 120:
         if cur_score >= WASH_TARGET_SCORE:
             log(f"选优：当前已达洗版目标档位（{cur_spec} ≥ {WASH_TARGET_SCORE}），不再升级", "INFO", show_id)
             return False
+        if cur_med and best_med < cur_med * 0.95:
+            log(f"选优：候选标注画质更高但实测文件更小"
+                f"（{best_med / 1024 ** 3:.1f}G/集 vs 当前 {cur_med / 1024 ** 3:.1f}G/集），保持不动",
+                "INFO", show_id)
+            return False
         reason = "画质升级"
     elif best_score >= cur_score - 40 and best["ts"] > cur_ts + 600:
+        if cur_med and best_med < cur_med * 0.85:
+            log(f"选优：候选更新但文件明显更小"
+                f"（{best_med / 1024 ** 3:.1f}G/集 vs 当前 {cur_med / 1024 ** 3:.1f}G/集），保持不动",
+                "INFO", show_id)
+            return False
         reason = "追新"
     elif best["ts"] > cur_ts + 600 and (best.get("eps") or 0) > cur_eps:
+        if cur_med and best_med < cur_med * 0.85:
+            log(f"选优：候选集数更多但文件明显更小"
+                f"（{best_med / 1024 ** 3:.1f}G/集 vs 当前 {cur_med / 1024 ** 3:.1f}G/集），保持不动",
+                "INFO", show_id)
+            return False
         reason = "追新（画质较低）"
     if not reason:
         log(f"选优：候选 {best['share_id']}（{best.get('spec')}，最新 {_fmt_ts(best['ts'])}）"
             f" 不比当前（{cur_spec}，{_fmt_ts(cur_ts)}）更优，保持不动", "INFO", show_id)
         return False
-    log(f"选优[{reason}]：{show.get('share_id')}（{cur_spec} / 最新 {_fmt_ts(cur_ts)}）"
-        f" -> {best['share_id']}（{best.get('spec')} / 最新 {_fmt_ts(best['ts'])}）", "OK", show_id)
+    log(f"选优[{reason}]：{show.get('share_id')}（{cur_spec} / {cur_med / 1024 ** 3:.1f}G/集 / 最新 {_fmt_ts(cur_ts)}）"
+        f" -> {best['share_id']}（{best.get('spec')} / {best_med / 1024 ** 3:.1f}G/集 / 最新 {_fmt_ts(best['ts'])}）", "OK", show_id)
     _switch_source(show, best["platform"], best["share_id"], best["pwd"], show_id)
     try:
         conn = get_db()
@@ -769,6 +831,7 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
             raise ShareEmpty("分享里没有视频文件：夸克返回 0 个文件，可能已失效、内容被删或链接不是这个分享")
         kind = show.get("kind") or "tv"
         items = []
+        _replaced = []
         if kind == "movie" or len(videos) == 1:
             videos.sort(key=lambda x: x[1], reverse=True)
             year = None
@@ -796,29 +859,55 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
             if len(_uniq) != len(parsed):
                 log(f"同源视频去重：{len(parsed)} -> {len(_uniq)}", "INFO", show_id)
             parsed = _uniq
-            # 沿用磁盘上已有文件路径（tidy 改成 TMDB 标题后，避免下次同步又写回源文件名）
+            # 沿用磁盘上已有文件路径（tidy 改成 TMDB 标题后，避免下次同步又写回源文件名）；
+            # 同时记下每个旧 strm 当前指向的 URL、以及本次网盘清单的大小，用于清晰度替换判断。
             existing = {}
+            old_urls = {}
             try:
                 if rebuild:
                     raise RuntimeError("source changed, rebuild paths")
                 _root = f"{LIB_ROOT}/{naming.sanitize(show['name'])}"
                 _code, _out, _err = exec_script(
-                    f"find {q(_root)} -name '*.strm' 2>/dev/null | head -5000", timeout=60)
+                    "find " + q(_root) + " -name '*.strm' -print0 2>/dev/null | "
+                    "while IFS= read -r -d '' f; do printf '%s|%s\\n' \"$f\" \"$(head -n 1 \"$f\" 2>/dev/null)\"; done | head -5000",
+                    timeout=120)
                 for _line in (_out or "").splitlines():
-                    _m = re.search(r"S(\d{2,3})E(\d{1,4})", _line, re.I)
-                    if _m and _line.startswith(LIB_ROOT + "/"):
-                        existing.setdefault(
-                            (int(_m.group(1)), int(_m.group(2))),
-                            _line[len(LIB_ROOT) + 1:])
+                    if "|" not in _line:
+                        continue
+                    _p, _u = _line.split("|", 1)
+                    _m = re.search(r"S(\d{2,3})E(\d{1,4})", _p, re.I)
+                    if _m and _p.startswith(LIB_ROOT + "/"):
+                        _key = (int(_m.group(1)), int(_m.group(2)))
+                        existing.setdefault(_key, _p[len(LIB_ROOT) + 1:])
+                        old_urls.setdefault(_key, _u.strip())
             except Exception:
                 existing = {}
+                old_urls = {}
+            _url_size = {make_url(show["mount_path"], _rel): _sz for _rel, _sz in videos}
+            _replaced = []
             for season, ep, title, rel, _size in parsed:
-                target = existing.get((season, ep)) or naming.tv_relpath(show["name"], season, ep, title)
-                items.append((target, make_url(show["mount_path"], rel)))
+                _target = existing.get((season, ep)) or naming.tv_relpath(show["name"], season, ep, title)
+                _new_url = make_url(show["mount_path"], rel)
+                _old_url = old_urls.get((season, ep))
+                if _old_url and _old_url != _new_url:
+                    _old_size = _url_size.get(_old_url)
+                    if _clearer_version(rel, _size, _old_url, _old_size):
+                        items.append((_target, _new_url, True))
+                        _replaced.append((season, ep, title, _old_size, _size))
+                        continue
+                    items.append((_target, _old_url))  # 旧版更清晰，保持原样
+                    continue
+                items.append((_target, _new_url))
             ep_count = len(parsed)
+            if _replaced:
+                log(f"替换更清晰版本 {len(_replaced)} 集："
+                    + "；".join(f"S{s:02d}E{e:02d} {t[:18]} "
+                                f"{(o or 0) / 1024 ** 3:.1f}G→{n / 1024 ** 3:.1f}G"
+                                for s, e, t, o, n in _replaced[:5]),
+                    "INFO", show_id)
             _save_season_labels(show_id, naming._parallel_season_map(videos))
         written = write_strm(items, show_id, overwrite=rebuild)
-        cleanup_stale(show["name"], [rel for rel, _ in items], show_id)
+        cleanup_stale(show["name"], [it[0] for it in items], show_id)
         try:
             alist.refresh_deep(show["mount_path"])
         except Exception as exc:
@@ -838,7 +927,9 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
             threading.Thread(target=_enrich_after, args=(emby_id, show["name"]), daemon=True).start()
             threading.Thread(target=_labels_bg, args=(show_id, emby_id), daemon=True).start()
         spec_score, _spec_obj, spec_label = quality.best_of([rel for rel, _s in videos])
-        msg = f"共 {ep_count} 集，本次新写入 {written}（{spec_label}）"
+        _repl_txt = f"，替换更清晰版本 {len(_replaced)} 集" if _replaced else ""
+        _max_gb = max([_sz for _, _sz in videos], default=0) / 1024 ** 3
+        msg = f"共 {ep_count} 集，本次新写入 {written}{_repl_txt}（{spec_label}，最大 {_max_gb:.1f}GB）"
         conn = get_db()
         conn.execute("UPDATE shows SET last_sync=?, last_msg=?, ep_count=?, emby_id=?, kind=?, "
                      "spec=?, score=?, files=?, needs_rebuild=0 WHERE id=?",
@@ -1606,16 +1697,16 @@ def bootstrap():
     except Exception:
         pass
     try:
-        run_shell(f"mkdir -p {q(LIB_ROOT)}", timeout=60)
+        exec_script(f"mkdir -p {q(LIB_ROOT)}", timeout=60)
     except Exception as exc:
         log(f"创建目录失败: {exc}", "WARN")
-    if os.environ.get("CHASE_ENABLED", "0") == "1":
-        try:
-            emby.ensure_library(os.environ.get("CHASE_LIBRARY", "追剧"), "tvshows")
-            log("Emby 库「追剧」就绪", "INFO")
-        except Exception as exc:
-            log(f"Emby 库检查失败: {exc}", "WARN")
+    try:
+        emby.ensure_library("追剧", "tvshows")
+        log("Emby 库「追剧」就绪", "INFO")
+    except Exception as exc:
+        log(f"Emby 库检查失败: {exc}", "WARN")
     threading.Thread(target=scheduler_loop, daemon=True).start()
+    threading.Thread(target=alist_patch_loop, daemon=True).start()
     threading.Thread(target=optimize_loop, daemon=True).start()
     threading.Thread(target=folders.scheduler_loop, args=(DB_PATH,), daemon=True).start()
     threading.Thread(target=enrich.enrich_missing_loop, args=(app,), daemon=True).start()
