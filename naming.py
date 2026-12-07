@@ -338,7 +338,7 @@ def movie_relpath(show: str, fname: str = "", year=None) -> str:
     return f"{show_dir}/{show_dir}.strm"
 
 # ---- 用 TMDB 剧集指南（季/集/播出日期）对齐网盘文件 ----
-_DATE_RE = re.compile(r"(20\d{2})[.\-年](\d{1,2})[.\-月](\d{1,2})")
+_DATE_RE = re.compile(r"(20\d{2})[.\-年](\d{1,2})[.\-月](\d{1,2})|(20\d{2})(\d{2})(\d{2})")
 _GUIDE_SEASON = re.compile(r"[Ss](\d{1,2})(?!\d)|第\s*(\d{1,2})\s*季")
 _QI_RE = re.compile(r"第\s*(\d{1,3})\s*期\s*([上下])?")
 
@@ -348,7 +348,11 @@ def _file_date(text: str):
     if not m:
         return None
     try:
-        return "%04d-%02d-%02d" % (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        if m.group(1) is not None:
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        else:
+            y, mo, d = int(m.group(4)), int(m.group(5)), int(m.group(6))
+        return "%04d-%02d-%02d" % (y, mo, d)
     except ValueError:
         return None
 
@@ -372,48 +376,109 @@ def _file_season(text: str):
         return None
 
 
+# 特别篇类型关键词，按「长词优先」排列，避免「还有加更」被「加更」先吞掉。
+_SPECIAL_KW = [
+    "超前彩蛋", "还有加更", "加更", "花絮特辑", "花絮", "彩蛋", "特辑",
+    "纯享", "先导", "预告", "片花", "直播", "名场面", "番外", "未删减",
+    "尝鲜", "体验", "特别", "幕后",
+]
+
+
+def _episode_kind(stem: str):
+    """从文件名/标题里抽取 (期号N, 上下half, 特别篇typeword)。
+
+    typeword 非空 → 特别篇；否则 half 非空 → 正片；两者都空但 N 有值 → 正片候选。
+    """
+    m = _QI_RE.search(stem or "")
+    n = int(m.group(1)) if m else None
+    half = (m.group(2) or "") if m else ""
+    tw = ""
+    for kw in _SPECIAL_KW:
+        if kw in (stem or ""):
+            tw = kw
+            break
+    return n, half, tw
+
+
 def remap_with_guide(show_name, parsed, guide):
     """按 TMDB 指南把 [(season, ep, title, rel, size)] 的季/集重映射。
 
-    优先用文件名日期匹配指南里的播出日期（前后 1 天），其次用「第N期上/下」
-    匹配指南集名；匹配不到保留原季/集。返回 (new_parsed, matched, dated_files)。
+    更稳的做法：**日期是主键**（跨源稳定、与目录命名无关），同一播出日往往
+    同时有「正片上/下」「纯享」「加更」「花絮特辑」等多条，再用文件名里的
+    typeword / 上下 做消歧。只有日期缺失时才退回到「第N期上/下」匹配。
+
+    返回 (new_parsed, matched, dated_files)。
     """
     date_idx, qi_idx = {}, {}
     for sn, rows in (guide or {}).items():
         for ep, name, air in rows:
             if air:
-                date_idx.setdefault(air, []).append((sn, ep))
+                date_idx.setdefault(air, []).append((sn, ep, name))
             m = _QI_RE.search(name or "")
             if m:
-                qi_idx.setdefault((int(m.group(1)), m.group(2) or ""), []).append((sn, ep))
+                qi_idx.setdefault((int(m.group(1)), m.group(2) or ""), []).append((sn, ep, name))
     out, matched, dated = [], 0, 0
     for season, ep, title, rel, size in parsed:
         d = _file_date(rel)
         if d:
             dated += 1
         sn = _file_season(rel.rsplit("/", 1)[0]) or _file_season(rel) or season or 1
+        stem = (title or "") or (rel.rsplit("/", 1)[-1] if rel else "")
+        n, half, tw = _episode_kind(stem)
+
+        def _score(cand, delta):
+            cs, ce, cname = cand
+            s = 0
+            nm = cname or ""
+            if tw:
+                # 特别篇：名字含 typeword 强命中，含「第N期」再加分，S0 优先
+                if tw in nm:
+                    s += 3
+                if n and f"第{n}期" in nm:
+                    s += 1
+                if cs == 0:
+                    s += 1
+            elif half:
+                # 正片：名字以「第N期上/下」开头强命中
+                head = f"第{n}期{half}"
+                if nm.startswith(head):
+                    s += 3
+                elif head in nm:
+                    s += 2
+                if cs != 0:
+                    s += 1
+            else:
+                if n and f"第{n}期" in nm:
+                    s += 1
+                if cs != 0:
+                    s += 1
+            if delta == 0:
+                s += 1
+            return s
+
         target = None
         if d:
-            _cands = []
+            scored = []
             for delta in (0, -1, 1):
                 k = _shift_date(d, delta)
-                _cands.extend(date_idx.get(k) or [])
-            if _cands:
-                # 同一天往往有正片与特别篇：优先同季，其次非特别篇
-                _same = [c for c in _cands if c[0] == sn]
-                if _same:
-                    target = _same[0]
-                elif not _file_season(rel):
-                    _main = [c for c in _cands if c[0] != 0] or _cands
-                    target = _main[0]
+                if not k:
+                    continue
+                for c in date_idx.get(k) or []:
+                    scored.append((_score(c, delta), delta, c))
+            if scored:
+                scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                best_score = scored[0][0]
+                # 有 typeword / half 时要求足够强，避免纯日期把正片错配成特别篇
+                floor = 3 if (tw or half) else 1
+                if best_score >= floor:
+                    target = scored[0][2]
         if target is None:
-            m = _QI_RE.search(title or rel)
-            if m:
-                want = (int(m.group(1)), m.group(2) or "")
+            want = (n, half) if n else None
+            if want:
                 _cands = list(qi_idx.get(want) or [])
-                if not _cands and want[1] == "":
-                    for (n, half), c in qi_idx.items():
-                        if n == want[0]:
+                if not _cands and not half:
+                    for (qn, qh), c in qi_idx.items():
+                        if qn == n:
                             _cands.extend(c)
                 if _cands:
                     _same = [c for c in _cands if c[0] == sn]
