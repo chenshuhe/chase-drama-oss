@@ -492,12 +492,12 @@ def discover_sources(show_id):
     return {"ok": True, "attached": attached, "covered": sorted(covered), "missing": missing}
 
 
-def _supplementary_items(show, show_id, have_keys):
-    """把 show_sources 里补充源的新集数合并进来。返回 (items, videos) 或 None。
+def _supplementary_items(show, show_id, have):
+    """把 show_sources 里补充源合并进来，返回 (items, videos, new_count)。
 
-    补充源单独用 TMDB 指南把「第4季」这类按日期定位的集归到正确季
-    （正片季错标会撞上主源 S1 而被跳过）；主源不做指南重映射，避免把
-    同一天的正片/纯享/加更错误合并。
+    have: {(season,ep): (size, target_rel)} 已由主源覆盖的集。补充源单独用 TMDB 指南把
+    「第4季」这类按日期定位的集归到正确季；同一集两源都有时，取文件更大者
+    （更大则强制覆盖到主源同一文件名，否则跳过），体现「最新 + 文件最大」规则。
     """
     rows = _show_sources(show_id)
     if not rows:
@@ -509,7 +509,7 @@ def _supplementary_items(show, show_id, have_keys):
             guide = metadata.tv_guide(hit["id"])
     except Exception:
         guide = {}
-    out_items, out_videos = [], []
+    out_items, out_videos, added = [], [], 0
     for r in rows:
         try:
             _ensure_source_storage(r)
@@ -520,15 +520,19 @@ def _supplementary_items(show, show_id, have_keys):
             if guide:
                 parsed, _mk, _dt = naming.remap_with_guide(show["name"], parsed, guide)
             for season, ep, title, rel, size in parsed:
-                if (season, ep) in have_keys:
-                    continue
-                have_keys.add((season, ep))
-                target = naming.tv_relpath(show["name"], season, ep, title)
-                out_items.append((target, make_url(r["mount_path"], rel)))
-                out_videos.append((rel, size))
+                k = (season, ep)
+                if k not in have:
+                    have[k] = (size, naming.tv_relpath(show["name"], season, ep, title))
+                    out_items.append((have[k][1], make_url(r["mount_path"], rel)))
+                    out_videos.append((rel, size))
+                    added += 1
+                elif size and size > (have[k][0] or 0) * 1.1:
+                    have[k] = (size, have[k][1])
+                    out_items.append((have[k][1], make_url(r["mount_path"], rel), True))
+                    out_videos.append((rel, size))
         except Exception as exc:
             log(f"补充源 {r['share_id']} 合并失败: {exc}", "WARN", show_id)
-    return (out_items, out_videos) if out_items else None
+    return (out_items, out_videos, added) if out_items else None
 
 
 def _probe_media_ok(mount_path: str, rel: str):
@@ -1101,8 +1105,10 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                 old_urls = {}
             _url_size = {make_url(show["mount_path"], _rel): _sz for _rel, _sz in videos}
             _replaced = []
+            _target_map = {}
             for season, ep, title, rel, _size in parsed:
                 _target = existing.get((season, ep)) or naming.tv_relpath(show["name"], season, ep, title)
+                _target_map[(season, ep)] = _target
                 _new_url = make_url(show["mount_path"], rel)
                 _old_url = old_urls.get((season, ep))
                 if _old_url and _old_url != _new_url:
@@ -1123,14 +1129,20 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                     "INFO", show_id)
             _save_season_labels(show_id, naming._parallel_season_map(videos))
         if kind == "tv":
-            _sup = _supplementary_items(show, show_id, {(s, e) for s, e, *_ in parsed})
+            _have = {(s, e): (sz, _target_map.get((s, e)) or naming.tv_relpath(show["name"], s, e, t))
+                     for s, e, t, _r, sz in parsed}
+            _sup = _supplementary_items(show, show_id, _have)
             if _sup:
                 items.extend(_sup[0])
                 videos.extend(_sup[1])
-                ep_count = len(parsed) + len(_sup[0])
-                log(f"多源合并：补充 {len(_sup[0])} 集（共 {ep_count} 集）", "INFO", show_id)
+                ep_count = len(parsed) + _sup[2]
+                log(f"多源合并：新增 {_sup[2]} 集，替换更清晰 {len(_sup[0]) - _sup[2]} 集（共 {ep_count} 集）",
+                    "INFO", show_id)
         written = write_strm(items, show_id, overwrite=rebuild)
-        cleanup_stale(show["name"], [it[0] for it in items], show_id)
+        # 追更模式：日常同步只做增量（新增/换更清晰版），不清理旧 strm，
+        # 避免补充源偶尔列目录不全时把已写入的集误删再重建。仅在重建时清理。
+        if rebuild:
+            cleanup_stale(show["name"], [it[0] for it in items], show_id)
         try:
             alist.refresh_deep(show["mount_path"])
         except Exception as exc:
