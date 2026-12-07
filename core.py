@@ -8,22 +8,16 @@ import time
 import urllib.parse
 import urllib.request
 
-ALIST = os.environ.get("ALIST_URL", os.environ.get("ALIST", "http://127.0.0.1:5244"))
-ALIST_DB = os.environ.get("ALIST_DB", "")
-EMBY = os.environ.get("EMBY_URL", os.environ.get("EMBY", "http://127.0.0.1:8096"))
-EMBY_CFG = os.environ.get("EMBY_CFG", "")
-EMBY_API_KEY = (os.environ.get("EMBY_API_KEY") or "").strip()
-EMBY_USER = os.environ.get("EMBY_USER", "admin")
-EMBY_PASS = os.environ.get("EMBY_PASS", "")
-PANSOU = os.environ.get("PANSOU", "")
+ALIST = os.environ.get("ALIST", "http://127.0.0.1:5234")
+ALIST_DB = os.environ.get("ALIST_DB", "/alist_data/data.db")
+EMBY = os.environ.get("EMBY", "http://127.0.0.1:6908")
+EMBY_CFG = os.environ.get("EMBY_CFG", "/strm-sync/sync.db")
+PANSOU = os.environ.get("PANSOU", "http://127.0.0.1:8888")
 DOCKER_SOCK = os.environ.get("DOCKER_SOCK", "/var/run/docker.sock")
 EMBY_CONTAINER = os.environ.get("EMBY_CONTAINER", "emby")
-WRITE_MODE = (os.environ.get("WRITE_MODE") or
-              ("docker" if os.path.exists(DOCKER_SOCK) else "local")).strip().lower()
-LIBRARY_ROOT = os.environ.get("LIBRARY_ROOT", "/volume_img/xiaoya").rstrip("/")
-LIB_ROOT = os.environ.get("LIB_ROOT", LIBRARY_ROOT + "/追剧")
+LIB_ROOT = os.environ.get("LIB_ROOT", "/volume_img/xiaoya/追剧")
 LIB_PATH = os.environ.get("LIB_PATH", "/media/追剧")
-STREAM_BASE = os.environ.get("STREAM_BASE", ALIST.rstrip("/") + "/d")
+STREAM_BASE = os.environ.get("STREAM_BASE", "http://127.0.0.1:5244/d")
 MOUNT_ROOT = os.environ.get("MOUNT_ROOT", "/追剧")
 SHARE_ROOT = os.environ.get("SHARE_ROOT", "/追剧")
 
@@ -117,19 +111,6 @@ def put_archive(container, path, data, timeout=600):
 def exec_script(script, timeout=600):
     """在 emby 容器里执行 sh -c 脚本，返回 (exit_code, stdout, stderr)。"""
     return exec_in(EMBY_CONTAINER, script, timeout)
-
-
-def run_shell(script, timeout=600):
-    """WRITE_MODE=local 时在本机执行；否则在 Emby 容器里执行。
-
-    local 模式用于把媒体目录直接挂载给本应用、不借助 Docker API 的部署方式。
-    """
-    if WRITE_MODE == "local":
-        import subprocess
-        r = subprocess.run(["sh", "-c", script], capture_output=True, text=True,
-                           timeout=timeout)
-        return r.returncode, r.stdout, r.stderr
-    return exec_script(script, timeout)
 
 
 class Alist:
@@ -362,7 +343,7 @@ class Emby:
         self._read_cfg()
 
     def _read_cfg(self):
-        self.user, self.password = EMBY_USER, EMBY_PASS
+        self.user, self.password = "xiaoya", "1234"
         try:
             conn = sqlite3.connect(f"file:{EMBY_CFG}?mode=ro", uri=True, timeout=5)
             row = conn.execute(
@@ -375,9 +356,6 @@ class Emby:
             pass
 
     def login(self):
-        if EMBY_API_KEY:
-            self.token = EMBY_API_KEY
-            return EMBY_API_KEY
         res = _req(EMBY + "/emby/Users/authenticatebyname", "POST",
                    {"Username": self.user, "Pw": self.password},
                    {"X-Emby-Authorization":

@@ -10,8 +10,23 @@ services:
     volumes:
       - ./data:/data
       # --- 本地直写模式（WRITE_MODE=local）---
-      # 把媒体根目录挂进来，容器内路径需与 LIBRARY_ROOT 一致：
+      # 把媒体根目录挂进来，容器内路径需与「设置 → 媒体路径」里的 LIBRARY_ROOT 一致：
       # - /data/media:/volume_img/xiaoya
       # --- Docker 写模式（WRITE_MODE=docker）---
       # 通过 Docker API 在 Emby 容器内写文件，需挂载 docker.sock：
       # - /var/run/docker.sock:/var/run/docker.sock
+
+  # ------------------------------------------------------------------
+  # 可选：网盘搜索（PanSou）。只做 strm 同步的话不需要它。
+  # 启动：docker compose --profile search up -d
+  # 然后在网页「设置 → 网盘搜索」把地址填成 http://pansou:8888
+  # ------------------------------------------------------------------
+  pansou:
+    image: ghcr.io/fish2018/pansou:latest
+    container_name: pansou
+    restart: unless-stopped
+    profiles: ["search"]
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      - "8888:8888"

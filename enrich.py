@@ -7,12 +7,16 @@
 import argparse
 import base64
 import json
+import os
 import sys
 import threading
 import time
 
 import core
 import metadata as M
+
+# Emby 侧媒体根目录（用于应用路径→Emby 路径映射）；settings.apply() 会热更新
+EMBY_MOUNT = os.environ.get("EMBY_MOUNT", "/media")
 
 _lock = threading.Lock()
 
@@ -249,7 +253,7 @@ def _emby_path(target_path):
     """把应用侧路径映射成 Emby 侧路径（两者可能不同，如 /volume_img/xiaoya -> /media）。"""
     tp = (target_path or "").rstrip("/")
     root = core.LIBRARY_ROOT.rstrip("/")
-    emb = os.environ.get("EMBY_MOUNT", "/media").rstrip("/")
+    emb = EMBY_MOUNT.rstrip("/")
     if root and tp.startswith(root):
         return emb + tp[len(root):]
     return tp

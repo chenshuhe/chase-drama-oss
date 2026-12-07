@@ -336,3 +336,96 @@ def movie_relpath(show: str, fname: str = "", year=None) -> str:
     if year:
         return f"{show_dir} ({year})/{show_dir} ({year}).strm"
     return f"{show_dir}/{show_dir}.strm"
+
+# ---- 用 TMDB 剧集指南（季/集/播出日期）对齐网盘文件 ----
+_DATE_RE = re.compile(r"(20\d{2})[.\-年](\d{1,2})[.\-月](\d{1,2})")
+_GUIDE_SEASON = re.compile(r"[Ss](\d{1,2})(?!\d)|第\s*(\d{1,2})\s*季")
+_QI_RE = re.compile(r"第\s*(\d{1,3})\s*期\s*([上下])?")
+
+
+def _file_date(text: str):
+    m = _DATE_RE.search(text or "")
+    if not m:
+        return None
+    try:
+        return "%04d-%02d-%02d" % (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return None
+
+
+def _shift_date(day: str, delta: int):
+    import datetime as _dt
+    try:
+        d = _dt.date.fromisoformat(day) + _dt.timedelta(days=delta)
+        return d.isoformat()
+    except Exception:
+        return None
+
+
+def _file_season(text: str):
+    m = _GUIDE_SEASON.search(text or "")
+    if not m:
+        return None
+    try:
+        return int(m.group(1) or m.group(2))
+    except Exception:
+        return None
+
+
+def remap_with_guide(show_name, parsed, guide):
+    """按 TMDB 指南把 [(season, ep, title, rel, size)] 的季/集重映射。
+
+    优先用文件名日期匹配指南里的播出日期（前后 1 天），其次用「第N期上/下」
+    匹配指南集名；匹配不到保留原季/集。返回 (new_parsed, matched, dated_files)。
+    """
+    date_idx, qi_idx = {}, {}
+    for sn, rows in (guide or {}).items():
+        for ep, name, air in rows:
+            if air:
+                date_idx.setdefault(air, []).append((sn, ep))
+            m = _QI_RE.search(name or "")
+            if m:
+                qi_idx.setdefault((int(m.group(1)), m.group(2) or ""), []).append((sn, ep))
+    out, matched, dated = [], 0, 0
+    for season, ep, title, rel, size in parsed:
+        d = _file_date(rel)
+        if d:
+            dated += 1
+        sn = _file_season(rel.rsplit("/", 1)[0]) or _file_season(rel) or season or 1
+        target = None
+        if d:
+            _cands = []
+            for delta in (0, -1, 1):
+                k = _shift_date(d, delta)
+                _cands.extend(date_idx.get(k) or [])
+            if _cands:
+                # 同一天往往有正片与特别篇：优先同季，其次非特别篇
+                _same = [c for c in _cands if c[0] == sn]
+                if _same:
+                    target = _same[0]
+                elif not _file_season(rel):
+                    _main = [c for c in _cands if c[0] != 0] or _cands
+                    target = _main[0]
+        if target is None:
+            m = _QI_RE.search(title or rel)
+            if m:
+                want = (int(m.group(1)), m.group(2) or "")
+                _cands = list(qi_idx.get(want) or [])
+                if not _cands and want[1] == "":
+                    for (n, half), c in qi_idx.items():
+                        if n == want[0]:
+                            _cands.extend(c)
+                if _cands:
+                    _same = [c for c in _cands if c[0] == sn]
+                    target = (_same or _cands)[0]
+        if target:
+            out.append((target[0], target[1], title, rel, size))
+            matched += 1
+        else:
+            out.append((sn, ep, title, rel, size))
+    # 重映射后可能撞集，保留画质/体积更好的一个
+    best = {}
+    for item in out:
+        k = (item[0], item[1])
+        best[k] = _better_item(best.get(k), item)
+    return sorted(best.values(), key=lambda x: (x[0], x[1])), matched, dated

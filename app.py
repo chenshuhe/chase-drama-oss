@@ -464,11 +464,45 @@ def _switch_source(show, platform, share_id, pwd, show_id=None):
     return show
 
 
+def _guide_mode():
+    """TMDB 集数对齐开关：环境变量 TMDB_GUIDE，或 /app/guide_mode 文件；默认 off。"""
+    v = (os.environ.get("TMDB_GUIDE") or "").strip().lower()
+    if not v:
+        try:
+            with open("/app/guide_mode") as f:
+                v = (f.read() or "").strip().lower()
+        except OSError:
+            v = ""
+    return v if v in ("off", "auto", "on") else "off"
+
+
 def resolve_auto(show, show_id=None):
     """自动订阅：按名称搜索 PanSou，取发布时间最新且可用的源。"""
     kw = _strip_book(show.get("search_kw") or show.get("name"))
-    log(f"自动订阅：搜索「{kw}」", "INFO", show_id)
-    data = pansou_search(kw)
+    kws = []
+    # TMDB 优先：拿官方剧名再搜；TMDB 没收录就按网盘资源名搜
+    try:
+        _hit = metadata.search_series(show["name"], kind="tv")
+        if _hit and (_hit.get("name") or "").strip():
+            _tn = _hit["name"].strip()
+            if _tn and _tn != kw:
+                kws.append(_tn)
+                log(f"自动订阅：TMDB 命中「{_tn}」，用官方剧名搜索", "INFO", show_id)
+        if not _hit:
+            log("自动订阅：TMDB 未收录，按网盘资源名搜索", "INFO", show_id)
+    except Exception:
+        pass
+    if kw not in kws:
+        kws.append(kw)
+    data = {}
+    for _k in kws:
+        log(f"自动订阅：搜索「{_k}」", "INFO", show_id)
+        try:
+            data = pansou_search(_k)
+        except Exception as exc:
+            data = {}
+        if (data.get("results") or {}):
+            break
     cands = []
     for platform, items in (data.get("results") or {}).items():
         for it in items or []:
@@ -586,7 +620,8 @@ def optimize_auto(show, show_id=None, force=False):
         if (c.get("eps") or 0) >= 5 and med and med < 0.8 * 1024 ** 3:
             sc -= 200
         return sc
-    best = max(found, key=lambda c: (_eff(c), c["ts"]))
+    # 时间优先：先比最新分享时间，再比画质/体积
+    best = max(found, key=lambda c: (c["ts"], _eff(c), c.get("med") or 0))
     name = show.get("name") or ""
     cur = _cand_info(name, show.get("platform"), show.get("share_id") or "", "")
     cur_ts = (cur or {}).get("ts") or 0
@@ -603,30 +638,20 @@ def optimize_auto(show, show_id=None, force=False):
     reason = ""
     if force:
         reason = "手动换源"
-    elif _eff(best) >= _eff({"score": cur_score, "med": cur_med, "eps": cur_eps}) + 120:
-        if cur_score >= WASH_TARGET_SCORE:
-            log(f"选优：当前已达洗版目标档位（{cur_spec} ≥ {WASH_TARGET_SCORE}），不再升级", "INFO", show_id)
-            return False
-        if cur_med and best_med < cur_med * 0.95:
-            log(f"选优：候选标注画质更高但实测文件更小"
-                f"（{best_med / 1024 ** 3:.1f}G/集 vs 当前 {cur_med / 1024 ** 3:.1f}G/集），保持不动",
-                "INFO", show_id)
-            return False
-        reason = "画质升级"
-    elif best_score >= cur_score - 40 and best["ts"] > cur_ts + 600:
-        if cur_med and best_med < cur_med * 0.85:
-            log(f"选优：候选更新但文件明显更小"
-                f"（{best_med / 1024 ** 3:.1f}G/集 vs 当前 {cur_med / 1024 ** 3:.1f}G/集），保持不动",
-                "INFO", show_id)
-            return False
-        reason = "追新"
-    elif best["ts"] > cur_ts + 600 and (best.get("eps") or 0) > cur_eps:
-        if cur_med and best_med < cur_med * 0.85:
-            log(f"选优：候选集数更多但文件明显更小"
-                f"（{best_med / 1024 ** 3:.1f}G/集 vs 当前 {cur_med / 1024 ** 3:.1f}G/集），保持不动",
-                "INFO", show_id)
-            return False
-        reason = "追新（画质较低）"
+    else:
+        cur_eff = _eff({"score": cur_score, "med": cur_med, "eps": cur_eps})
+        best_eff = _eff(best)
+        newer = best["ts"] > cur_ts + 600
+        if newer:
+            # 时间优先：更新的分享优先切换；体积只做提示，不再否决
+            reason = "追新"
+            if cur_med and best_med and best_med < cur_med * 0.6:
+                log(f"选优：新源明显偏小（{best_med / 1024 ** 3:.1f}G/集 vs {cur_med / 1024 ** 3:.1f}G/集），按时间优先仍切换", "INFO", show_id)
+        elif abs(best["ts"] - cur_ts) <= 600 and best_eff >= cur_eff + 120:
+            if cur_score >= WASH_TARGET_SCORE:
+                log(f"选优：当前已达洗版目标档位（{cur_spec} ≥ {WASH_TARGET_SCORE}），不再升级", "INFO", show_id)
+                return False
+            reason = "画质升级（同时间档）"
     if not reason:
         log(f"选优：候选 {best['share_id']}（{best.get('spec')}，最新 {_fmt_ts(best['ts'])}）"
             f" 不比当前（{cur_spec}，{_fmt_ts(cur_ts)}）更优，保持不动", "INFO", show_id)
@@ -859,6 +884,25 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
             if len(_uniq) != len(parsed):
                 log(f"同源视频去重：{len(parsed)} -> {len(_uniq)}", "INFO", show_id)
             parsed = _uniq
+            # TMDB 集数对齐（可选开关 TMDB_GUIDE=off|auto|on；off 时完全沿用原文件名解析）
+            _gm = _guide_mode()
+            if _gm in ("auto", "on") and kind == "tv":
+                try:
+                    _hit = metadata.search_series(show["name"], kind="tv")
+                    _guide = metadata.tv_guide(_hit["id"]) if _hit else {}
+                    if _guide:
+                        _new, _mk, _dated = naming.remap_with_guide(show["name"], parsed, _guide)
+                        _ok = _gm == "on" or (_dated >= 5 and _mk >= max(5, int(_dated * 0.4)))
+                        if _ok:
+                            parsed = _new
+                            _ss = ",".join("S%d" % s for s in sorted({p[0] for p in parsed}))
+                            log(f"TMDB 集数对齐：命中 {_mk}/{_dated} 个带日期文件，采用（{_ss}）", "INFO", show_id)
+                        else:
+                            log(f"TMDB 集数对齐：仅命中 {_mk}/{_dated}，保持原文件名解析", "INFO", show_id)
+                    else:
+                        log("TMDB 集数对齐：暂无剧集指南，保持原文件名解析", "INFO", show_id)
+                except Exception as _e:
+                    log(f"TMDB 集数对齐失败（按原逻辑）: {_e}", "WARN", show_id)
             # 沿用磁盘上已有文件路径（tidy 改成 TMDB 标题后，避免下次同步又写回源文件名）；
             # 同时记下每个旧 strm 当前指向的 URL、以及本次网盘清单的大小，用于清晰度替换判断。
             existing = {}

@@ -11,7 +11,7 @@ import time
 import urllib.request
 
 TMDB_KEY = os.environ.get("TMDB_API_KEY", "")
-TMDB_PROXY = os.environ.get("TMDB_PROXY", "").strip()
+TMDB_PROXY = os.environ.get("TMDB_PROXY", "http://127.0.0.1:7890")
 LANG = "zh-CN"
 
 _opener = None
@@ -349,3 +349,48 @@ def movie_info(name):
 
 def movie_full(mid):
     return tmdb(f"/movie/{int(mid)}", append_to_response="credits,external_ids")
+
+# ---- 剧集指南（TMDB 季/集），用于把网盘文件按 TMDB 集数对齐 ----
+_guide_cache = {}
+
+
+def tv_guide(tv_id, ttl=86400):
+    """{season_number: [(ep, name, air_date), ...]}，进程内缓存。"""
+    import time as _t
+    if not tv_id:
+        return {}
+    hit = _guide_cache.get(tv_id)
+    if hit and _t.time() - hit[0] < ttl:
+        return hit[1]
+    _cf = "/tmp/.tv_guide_%s.json" % tv_id
+    try:
+        import json as _j
+        with open(_cf) as f:
+            _d = _j.load(f)
+        if _t.time() - _d.get("ts", 0) < ttl:
+            out = {int(k): [tuple(r) for r in v] for k, v in (_d.get("guide") or {}).items()}
+            _guide_cache[tv_id] = (_t.time(), out)
+            return out
+    except Exception:
+        pass
+    data = tmdb(f"/tv/{tv_id}", language=LANG, append_to_response="seasons")
+    out = {}
+    for s in data.get("seasons") or []:
+        sn = s.get("season_number")
+        if sn is None:
+            continue
+        detail = tmdb(f"/tv/{tv_id}/season/{sn}", language=LANG)
+        rows = []
+        for e in detail.get("episodes") or []:
+            rows.append((e.get("episode_number"), e.get("name") or "",
+                         e.get("air_date") or ""))
+        if rows:
+            out[int(sn)] = sorted(rows)
+    _guide_cache[tv_id] = (_t.time(), out)
+    try:
+        import json as _j
+        with open(_cf, "w") as f:
+            _j.dump({"ts": _t.time(), "guide": {str(k): v for k, v in out.items()}}, f)
+    except Exception:
+        pass
+    return out
