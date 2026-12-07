@@ -235,7 +235,8 @@ def tidy_show(show, root, log=print):
         groups = {}
         for it in items:
             groups.setdefault((it["sn"], it["ep"], _norm_key(it["title"])), []).append(it)
-        trash_root = f"{root}/_tidy_trash_{time.strftime('%Y%m%d_%H%M')}"
+        # 去重移除的文件放到库目录外的隐藏目录，避免被 Emby 扫成重复剧集
+        trash_root = f"{os.path.dirname(root)}/.tidy_trash_{time.strftime('%Y%m%d_%H%M')}/{os.path.basename(root)}"
         drop_lines, dropped = [], 0
         for key, lst in groups.items():
             if len(lst) < 2:
