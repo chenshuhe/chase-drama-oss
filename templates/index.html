@@ -60,13 +60,6 @@
   .toast { position:fixed; right:20px; top:20px; background:#1f2a3a; border:1px solid #35507a;
            padding:10px 16px; border-radius:10px; display:none; z-index:99; }
 
-  /* ---------- 设置页 ---------- */
-  #settingsBody label { margin-bottom: 14px; }
-  #settingsBody input[type=text], #settingsBody input[type=password],
-  #settingsBody input[type=number], #settingsBody select { width: 100%; }
-  #settingsBody .card h3 { margin-bottom: 6px; }
-  .kv { display: flex; align-items: flex-start; gap: 10px; margin: 6px 0; }
-
   /* ---------- 手机端 ---------- */
   @media (max-width: 720px) {
     header { padding:10px 12px; gap:8px; flex-wrap:wrap; }
@@ -107,7 +100,6 @@
   <div class="tab" data-tab="folders">影视同步</div>
   <div class="tab" data-tab="search">搜索</div>
   <div class="tab" data-tab="logs">日志</div>
-  <div class="tab" data-tab="settings">设置</div>
 </div>
 <main>
   <section id="tab-shows">
@@ -167,12 +159,6 @@
     </div>
   </section>
   <section id="tab-search" style="display:none">
-    <div class="card" id="searchNotice" style="display:none;border-color:#5a4a26">
-      <div class="warn" style="margin-bottom:4px">未配置 PanSou 搜索服务（可选组件）</div>
-      <div class="muted">「搜索」和追剧的「自动订阅 / 换源」依赖它；只做影视同步可以忽略。
-        <a href="#" class="link" onclick="goSettings();return false">去设置</a>，
-        或在 docker 里执行 <code>docker compose --profile search up -d</code> 启动内置服务。</div>
-    </div>
     <div class="card">
       <h3>网盘搜索（PanSou 聚合）</h3>
       <div class="row">
@@ -199,23 +185,6 @@
         <tbody id="logRows"></tbody>
       </table></div>
     </div>
-  </section>
-
-  <section id="tab-settings" style="display:none">
-    <div class="card">
-      <div class="row" style="justify-content:space-between">
-        <h3 style="margin:0">设置</h3>
-        <div class="row">
-          <button class="primary" onclick="saveSettings()">保存设置</button>
-          <button onclick="testTarget('all')">测试全部连接</button>
-        </div>
-      </div>
-      <div class="muted" style="margin-top:6px">
-        保存后立即生效。这里的设置会覆盖 .env 中同名变量；密钥留空表示不修改。
-      </div>
-    </div>
-    <div id="settingsBody"></div>
-    <div class="card" id="settingsResult" style="display:none"></div>
   </section>
 </main>
 <div class="mask" id="editMask" style="display:none">
@@ -260,7 +229,6 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   document.getElementById('tab-' + t.dataset.tab).style.display = '';
   if (t.dataset.tab === 'logs') loadLogs();
   if (t.dataset.tab === 'folders') loadFolders();
-  if (t.dataset.tab === 'settings') loadSettings();
 });
 
 function toast(msg, isErr) {
@@ -290,27 +258,7 @@ async function loadStatus() {
     const st = d.state || {};
     document.getElementById('syncState').textContent =
       st.running ? '同步中…' : (st.last ? '上次全量 ' + st.last : '空闲');
-    applyStatusFlags(d);
   } catch (e) {}
-}
-
-function applyStatusFlags(d) {
-  const chaseTab = document.querySelector('.tab[data-tab="shows"]');
-  if (chaseTab && d.chase_enabled === false) {
-    chaseTab.style.display = 'none';
-    const active = document.querySelector('.tab.active');
-    if (active && active.dataset.tab === 'shows') {
-      const other = document.querySelector('.tab[data-tab="folders"]');
-      if (other) other.click();
-    }
-  }
-  const notice = document.getElementById('searchNotice');
-  if (notice) notice.style.display = d.pansou ? 'none' : 'block';
-}
-
-function goSettings() {
-  const t = document.querySelector('.tab[data-tab="settings"]');
-  if (t) t.click();
 }
 
 async function loadShows() {
@@ -625,107 +573,6 @@ async function loadLogs() {
        <td class="${l.level === 'ERROR' ? 'err' : (l.level === 'WARN' ? 'warn' : 'ok')}">${esc(l.level)}</td>
        <td style="word-break:break-all">${esc(l.message)}</td></tr>`).join('');
   } catch (e) {}
-}
-
-// ---------------- 设置页 ----------------
-const SETTING_NAMES = {alist: 'Alist', emby: 'Emby', tmdb: 'TMDB', pansou: 'PanSou'};
-let SETTINGS = null;
-
-async function loadSettings() {
-  try {
-    const d = await api('/api/settings');
-    SETTINGS = d;
-    renderSettings(d);
-  } catch (e) { toast('读取设置失败: ' + e.message, true); }
-}
-
-function fieldHtml(f) {
-  const id = 'set_' + f.key;
-  let input;
-  if (f.type === 'bool') {
-    const on = String(f.value).toLowerCase() === '1' || String(f.value).toLowerCase() === 'true';
-    input = `<label style="display:flex;align-items:center;gap:8px;color:var(--text)">`
-      + `<input type="checkbox" data-sk="${esc(f.key)}" id="${id}" ${on ? 'checked' : ''} style="width:auto"> 开启</label>`;
-  } else if (f.type === 'select') {
-    input = `<select data-sk="${esc(f.key)}" id="${id}">`
-      + (f.options || []).map(o =>
-          `<option value="${esc(o.value)}" ${String(f.value) === String(o.value) ? 'selected' : ''}>${esc(o.label)}</option>`).join('')
-      + '</select>';
-  } else {
-    const type = f.secret ? 'password' : (f.type === 'int' ? 'number' : 'text');
-    const ph = f.secret ? (f.has_value ? '已设置，留空不修改' : '未设置') : (f.placeholder || '');
-    const val = f.secret ? '' : esc(f.value == null ? '' : f.value);
-    input = `<input type="${type}" data-sk="${esc(f.key)}" id="${id}" value="${val}"
-             placeholder="${esc(ph)}" autocomplete="off">`;
-  }
-  const clear = (f.secret && f.has_value)
-    ? `<a href="#" class="link" style="font-size:12px" onclick="clearSetting('${esc(f.key)}');return false">清除已保存值（回退到 .env）</a>`
-    : '';
-  return `<label style="display:flex;flex-direction:column;gap:6px">
-    <span class="muted" style="font-size:13px">${esc(f.label)}</span>
-    ${input}
-    ${clear}
-    ${f.hint ? `<span class="muted" style="font-size:12px">${esc(f.hint)}</span>` : ''}
-  </label>`;
-}
-
-function renderSettings(d) {
-  const body = document.getElementById('settingsBody');
-  body.innerHTML = (d.groups || []).map(g => `
-    <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:6px">
-        <h3 style="margin:0">${esc(g.title)}</h3>
-        ${g.test ? `<button class="ghost" onclick="testTarget('${esc(g.test)}')">测试连接</button>` : ''}
-      </div>
-      ${g.desc ? `<div class="muted" style="margin-bottom:10px">${esc(g.desc)}</div>` : ''}
-      ${(g.fields || []).map(fieldHtml).join('')}
-    </div>`).join('');
-}
-
-function collectSettings() {
-  const values = {};
-  document.querySelectorAll('#settingsBody [data-sk]').forEach(el => {
-    values[el.dataset.sk] = el.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value;
-  });
-  return values;
-}
-
-async function saveSettings() {
-  try {
-    await api('/api/settings', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({values: collectSettings()})});
-    toast('设置已保存并生效');
-    await loadSettings();
-    loadStatus();
-  } catch (e) { toast('保存失败: ' + e.message, true); }
-}
-
-async function clearSetting(key) {
-  if (!confirm('清除该配置，回退到 .env / 默认值？')) return;
-  try {
-    await api('/api/settings', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({values: {[key]: null}})});
-    toast('已清除，已回退到 .env / 默认值');
-    await loadSettings();
-    loadStatus();
-  } catch (e) { toast('清除失败: ' + e.message, true); }
-}
-
-async function testTarget(target) {
-  const box = document.getElementById('settingsResult');
-  box.style.display = 'block';
-  box.innerHTML = '<div class="muted">正在测试连接…</div>';
-  try {
-    const d = await api('/api/settings/test', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({target: target, values: collectSettings()})});
-    box.innerHTML = '<h3 style="margin-top:0">连接测试</h3>' + ((d.results || []).map(r => `
-      <div class="kv">
-        <span class="pill" style="min-width:64px;text-align:center">${esc(SETTING_NAMES[r.target] || r.target)}</span>
-        <span class="${r.ok ? 'ok' : 'err'}">${r.ok ? '✓ ' : '✗ '}${esc(r.msg)}</span>
-      </div>`).join('') || '<div class="muted">没有结果</div>');
-  } catch (e) {
-    box.innerHTML = `<div class="err">测试失败：${esc(e.message)}</div>`;
-  }
 }
 
 loadShows();

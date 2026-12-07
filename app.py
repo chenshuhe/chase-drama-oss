@@ -74,6 +74,17 @@ def init_db():
         level TEXT,
         message TEXT
     );
+    CREATE TABLE IF NOT EXISTS show_sources (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        show_id INTEGER,
+        platform TEXT,
+        share_id TEXT,
+        share_pwd TEXT,
+        mount_path TEXT,
+        storage_id INTEGER,
+        note TEXT,
+        created_at TEXT
+    );
     CREATE TABLE IF NOT EXISTS pending_movies (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT,
@@ -357,6 +368,167 @@ AUTO_PLATFORMS = ("quark", "aliyun", "115")
 
 def _strip_book(name):
     return (name or "").strip().strip("《》「」")
+
+
+def _show_sources(show_id):
+    conn = get_db()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM show_sources WHERE show_id=? ORDER BY id", (show_id,)).fetchall()]
+    conn.close()
+    return rows
+
+
+def _ensure_source_storage(src):
+    """确保某个补充源的 Alist 挂载存在，返回 storage_id。"""
+    mp = src.get("mount_path") or ""
+    st = alist.find_storage(mp)
+    if st and st.get("status") == "work":
+        return st.get("id")
+    st = alist.find_storage(mp)
+    if st and str(src.get("storage_id")) == str(st.get("id")):
+        return st.get("id")
+    if st:
+        try:
+            alist.delete_storage(st["id"])
+        except Exception:
+            pass
+    creds = alist.credentials()
+    if src.get("platform") == "quark":
+        addition = {"cookie": creds["quark_cookie"], "share_id": src["share_id"],
+                    "share_pwd": src.get("share_pwd") or "", "root_folder_id": "0",
+                    "order_by": "name", "order_direction": "asc"}
+        driver = "QuarkShare"
+    else:
+        raise RuntimeError(f"暂不支持补充源平台: {src.get('platform')}")
+    sid = alist.create_storage(mp, driver, addition)
+    for _ in range(10):
+        time.sleep(2)
+        try:
+            alist.list_dir(mp, per_page=1)
+            break
+        except Exception:
+            continue
+    conn = get_db()
+    conn.execute("UPDATE show_sources SET storage_id=? WHERE id=?", (sid, src["id"]))
+    conn.commit()
+    conn.close()
+    return sid
+
+
+def attach_source(show_id, platform, share_id, pwd, note=""):
+    conn = get_db()
+    row = conn.execute("SELECT * FROM show_sources WHERE show_id=? AND share_id=?",
+                       (show_id, share_id)).fetchone()
+    if row:
+        conn.close()
+        return dict(row)
+    show = dict(conn.execute("SELECT * FROM shows WHERE id=?", (show_id,)).fetchone())
+    conn.close()
+    mp = f"/追剧/{naming.sanitize(show['name'])}/S_{share_id[:6]}"
+    conn = get_db()
+    cur = conn.execute("INSERT INTO show_sources (show_id, platform, share_id, share_pwd, mount_path, note, created_at) "
+                       "VALUES (?,?,?,?,?,?,?)",
+                       (show_id, platform, share_id, pwd or "", mp, note, now()))
+    conn.commit()
+    conn.close()
+    return {"id": cur.lastrowid, "show_id": show_id, "platform": platform,
+            "share_id": share_id, "share_pwd": pwd or "", "mount_path": mp, "note": note}
+
+
+def _season_coverage(name, share_id):
+    """用 TMDB 指南评估一个分享覆盖哪些季。返回 (dist, total)。"""
+    import collections as _c
+    try:
+        hit = metadata.search_series(name, kind="tv")
+        guide = metadata.tv_guide(hit["id"]) if hit else {}
+        _st, _ti, out = quark.share_walk(share_id)
+        vids = [(d["path"], d["size"]) for d in out
+                if any(d["path"].lower().endswith(e) for e in naming.VIDEO_EXT)]
+        parsed = naming.parse_files(name, vids)
+        if guide:
+            parsed, _mk, _dt = naming.remap_with_guide(name, parsed, guide)
+        return dict(_c.Counter(p[0] for p in parsed)), len(vids)
+    except Exception:
+        return None, 0
+
+
+def discover_sources(show_id):
+    """按 TMDB 季清单，从网盘搜索结果里把「当前源没覆盖到的季」作为补充源挂上。"""
+    conn = get_db()
+    show = dict(conn.execute("SELECT * FROM shows WHERE id=?", (show_id,)).fetchone())
+    conn.close()
+    name = show.get("name") or ""
+    hit = metadata.search_series(name, kind="tv")
+    if not hit:
+        return {"ok": True, "attached": [], "reason": "TMDB 未收录"}
+    guide = metadata.tv_guide(hit["id"])
+    seasons = sorted(k for k in guide if k != 0)
+    cur = _season_coverage(name, show.get("share_id") or "")[0] or {}
+    covered = set(k for k in seasons if cur.get(k, 0) >= 3)
+    for r in _show_sources(show_id):
+        d, _n = _season_coverage(name, r["share_id"])
+        for k in seasons:
+            if (d or {}).get(k, 0) >= 3:
+                covered.add(k)
+    missing = [k for k in seasons if k not in covered]
+    if not missing:
+        return {"ok": True, "attached": [], "covered": sorted(covered), "missing": []}
+    data = pansou_search(name)
+    attached = []
+    existing = {r["share_id"] for r in _show_sources(show_id)}
+    for it in (data.get("results") or {}).get("quark") or []:
+        _p, sid, pwd = parse_share_url(it.get("url") or "", it.get("password") or "")
+        if not sid or sid in existing or sid == show.get("share_id"):
+            continue
+        d, n = _season_coverage(name, sid)
+        add = [k for k in missing if (d or {}).get(k, 0) >= 3]
+        if add:
+            attach_source(show_id, "quark", sid, pwd, f"补季 {','.join('S%d'%k for k in add)}")
+            attached.append({"share_id": sid, "seasons": add, "note": (it.get("note") or "")[:20]})
+            for k in add:
+                missing.remove(k)
+        if not missing:
+            break
+    return {"ok": True, "attached": attached, "covered": sorted(covered), "missing": missing}
+
+
+def _supplementary_items(show, show_id, have_keys):
+    """把 show_sources 里补充源的新集数合并进来。返回 (items, videos) 或 None。
+
+    补充源单独用 TMDB 指南把「第4季」这类按日期定位的集归到正确季
+    （正片季错标会撞上主源 S1 而被跳过）；主源不做指南重映射，避免把
+    同一天的正片/纯享/加更错误合并。
+    """
+    rows = _show_sources(show_id)
+    if not rows:
+        return None
+    guide = {}
+    try:
+        hit = metadata.search_series(show.get("name") or "", kind="tv")
+        if hit:
+            guide = metadata.tv_guide(hit["id"])
+    except Exception:
+        guide = {}
+    out_items, out_videos = [], []
+    for r in rows:
+        try:
+            _ensure_source_storage(r)
+            files = alist.walk(r["mount_path"], deadline=240)
+            vids = [(rel, sz) for rel, sz in files
+                    if any(rel.lower().endswith(e) for e in naming.VIDEO_EXT)]
+            parsed = naming.parse_files(show["name"], vids)
+            if guide:
+                parsed, _mk, _dt = naming.remap_with_guide(show["name"], parsed, guide)
+            for season, ep, title, rel, size in parsed:
+                if (season, ep) in have_keys:
+                    continue
+                have_keys.add((season, ep))
+                target = naming.tv_relpath(show["name"], season, ep, title)
+                out_items.append((target, make_url(r["mount_path"], rel)))
+                out_videos.append((rel, size))
+        except Exception as exc:
+            log(f"补充源 {r['share_id']} 合并失败: {exc}", "WARN", show_id)
+    return (out_items, out_videos) if out_items else None
 
 
 def _probe_media_ok(mount_path: str, rel: str):
@@ -950,6 +1122,13 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                                 for s, e, t, o, n in _replaced[:5]),
                     "INFO", show_id)
             _save_season_labels(show_id, naming._parallel_season_map(videos))
+        if kind == "tv":
+            _sup = _supplementary_items(show, show_id, {(s, e) for s, e, *_ in parsed})
+            if _sup:
+                items.extend(_sup[0])
+                videos.extend(_sup[1])
+                ep_count = len(parsed) + len(_sup[0])
+                log(f"多源合并：补充 {len(_sup[0])} 集（共 {ep_count} 集）", "INFO", show_id)
         written = write_strm(items, show_id, overwrite=rebuild)
         cleanup_stale(show["name"], [it[0] for it in items], show_id)
         try:
@@ -1167,6 +1346,32 @@ def api_interval(sid):
 @app.route("/api/shows/<int:sid>/sync", methods=["POST"])
 def api_sync_one(sid):
     threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/shows/<int:sid>/sources", methods=["GET"])
+def api_sources(sid):
+    return jsonify({"ok": True, "sources": _show_sources(sid)})
+
+
+@app.route("/api/shows/<int:sid>/sources/discover", methods=["POST"])
+def api_sources_discover(sid):
+    return jsonify(discover_sources(sid))
+
+
+@app.route("/api/shows/<int:sid>/sources/<int:srcid>", methods=["DELETE"])
+def api_sources_del(sid, srcid):
+    conn = get_db()
+    row = conn.execute("SELECT * FROM show_sources WHERE id=? AND show_id=?",
+                       (srcid, sid)).fetchone()
+    if row:
+        try:
+            alist.delete_storage(row["storage_id"])
+        except Exception:
+            pass
+        conn.execute("DELETE FROM show_sources WHERE id=?", (srcid,))
+        conn.commit()
+    conn.close()
     return jsonify({"ok": True})
 
 

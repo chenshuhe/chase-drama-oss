@@ -15,15 +15,13 @@ from datetime import datetime, timedelta, timezone
 import naming_lib as nm
 import quality
 import stage
-from core import (Alist, Emby, exec_script, run_shell, LIBRARY_ROOT,
-                 STREAM_BASE, WRITE_MODE)
+from core import Alist, Emby, exec_script
 
 CN_TZ = timezone(timedelta(hours=8))
 
-_LO = os.environ.get("LIBRARY_ROOT", "/volume_img/xiaoya").rstrip("/")
-PENDING_LIB = os.environ.get("PENDING_LIB", _LO + "/_未匹配电影")
-PENDING_CF = os.environ.get("PENDING_CF", _LO + "/_冲突电影")
-SYNC_MOVIE = os.environ.get("SYNC_MOVIE", _LO + "/电影/中国/云盘同步")
+PENDING_LIB = "/volume_img/xiaoya/_未匹配电影"
+PENDING_CF = "/volume_img/xiaoya/_冲突电影"
+SYNC_MOVIE = "/volume_img/xiaoya/电影/中国/云盘同步"
 
 
 def _tmdb_ok(name):
@@ -100,7 +98,7 @@ def restore_pending(db_path, pid, new_name=None, skip_after=False):
         if rel:
             d = os.path.dirname(rel)
             if d:
-                run_shell("rm -rf %s" % _SQ(os.path.join(src_root, d)), timeout=120)
+                exec_script("rm -rf %s" % _SQ(os.path.join(src_root, d)), timeout=120)
     conn.execute("DELETE FROM pending_movies WHERE id=?", (pid,))
     conn.commit()
     conn.close()
@@ -111,13 +109,13 @@ def restore_pending(db_path, pid, new_name=None, skip_after=False):
 
 # alist 目录 -> (目标目录, Emby 库名, 是否电影)
 LIBRARY_MAP = {
-    "/每日更新/同步更新中/综艺实时同步更新": (_LO + "/综艺", "综艺", False),
-    "/综艺/国内综艺": (_LO + "/综艺/国内综艺", "综艺", False),
-    "/每日更新/同步更新中/动漫实时同步更新": (_LO + "/动漫", "动漫", False),
-    "/每日更新/同步更新中/电影实时同步更新": (_LO + "/电影/中国/云盘同步", "电影", True),
-    "/每日更新/同步更新中/电视剧实时同步更新": (_LO + "/电视剧", "电视剧", False),
-    "/每日更新/擦边短剧（夸克）": (_LO + "/短剧", "短剧", False),
-    "/每日更新/爽文短剧": (_LO + "/短剧", "短剧", False),
+    "/每日更新/同步更新中/综艺实时同步更新": ("/volume_img/xiaoya/综艺", "综艺", False),
+    "/综艺/国内综艺": ("/volume_img/xiaoya/综艺/国内综艺", "综艺", False),
+    "/每日更新/同步更新中/动漫实时同步更新": ("/volume_img/xiaoya/动漫", "动漫", False),
+    "/每日更新/同步更新中/电影实时同步更新": ("/volume_img/xiaoya/电影/中国/云盘同步", "电影", True),
+    "/每日更新/同步更新中/电视剧实时同步更新": ("/volume_img/xiaoya/电视剧", "电视剧", False),
+    "/每日更新/擦边短剧（夸克）": ("/volume_img/xiaoya/短剧", "短剧", False),
+    "/每日更新/爽文短剧": ("/volume_img/xiaoya/短剧", "短剧", False),
 }
 MIGRATE_DB = os.environ.get("STRM_SYNC_DB", "/strm-sync/sync.db")
 
@@ -356,7 +354,7 @@ def _parse_files(files, is_movie):
 
 
 def _stream_url(rel, alist_path=""):
-    base = STREAM_BASE
+    base = "http://127.0.0.1:5244/d"
     parts = [p for p in alist_path.strip("/").split("/") if p] + rel.split("/")
     return base + "/" + "/".join(_q(p) for p in parts)
 
@@ -385,7 +383,7 @@ def _write(target_base, items, show_log=None, alist_path=""):
                       "elif printf '%%s\\n' %s > %s; then echo OK%d; else echo ERR%d; fi"
                       % (_SQ(d), _SQ(path), i, _SQ(url), _SQ(path), i, i))
             lines.append(script)
-        _code, out, _err = run_shell("\n".join(lines), timeout=300)
+        _code, out, _err = exec_script("\n".join(lines), timeout=300)
         for i, (key, item) in enumerate(meta):
             if ("OK%d" % i) in out:
                 ok.append(key)
@@ -426,29 +424,11 @@ def _emby_lib_for(target_path):
 
 def _scan_urls(target_base, timeout=300):
     """扫描目标目录里所有 strm，返回 {url: [rel, ...]}（rel 相对 target_base）。"""
-    if WRITE_MODE == "local":
-        urls = {}
-        base = target_base.rstrip("/") + "/"
-        for root, _dirs, files in os.walk(target_base):
-            for fn in files:
-                if not fn.endswith(".strm"):
-                    continue
-                p = os.path.join(root, fn)
-                try:
-                    with open(p, encoding="utf-8", errors="replace") as fh:
-                        url = fh.read().strip()
-                except OSError:
-                    continue
-                if not url:
-                    continue
-                rel = p[len(base):] if p.startswith(base) else os.path.relpath(p, target_base)
-                urls.setdefault(url, []).append(rel.replace(os.sep, "/"))
-        return urls
     t = _SQ(target_base.rstrip("/"))
     script = ("find %s -name '*.strm' -type f 2>/dev/null | while IFS= read -r f; do "
               "printf '%%s\\t' \"$f\"; tr -d '\\r\\n' < \"$f\"; printf '\\n'; done"
               % t)
-    _code, out, _err = run_shell(script, timeout=timeout)
+    _code, out, _err = exec_script(script, timeout=timeout)
     urls = {}
     base = target_base.rstrip("/") + "/"
     for line in (out or "").splitlines():
@@ -502,7 +482,7 @@ def dedupe_target(target_base, dry_run=True, same_title_only=True):
         for rel in losers:
             path = target_base + "/" + rel
             parent = os.path.dirname(path)
-            code, out, err = run_shell(
+            code, out, err = exec_script(
                 "rm -f %s; rmdir -p %s 2>/dev/null; [ -e %s ] && echo RC-1 || echo RC-0"
                 % (_SQ(path), _SQ(parent), _SQ(path)), timeout=60)
             if "RC-0" in (out or ""):
@@ -561,24 +541,6 @@ def _write_direct(target_base, items, is_movie, alist_path="", existing=None):
         nonlocal errs
         if not batch:
             return
-        if WRITE_MODE == "local":
-            for kind, dst, data, key in batch:
-                try:
-                    os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    if os.path.exists(dst):
-                        if kind == "strm" and key is not None:
-                            skip.append(key)
-                        continue
-                    with open(dst, "w", encoding="utf-8") as fh:
-                        fh.write(data)
-                    if kind == "strm" and key is not None:
-                        ok.append(key)
-                except OSError:
-                    if kind == "strm":
-                        errs += 1
-                        if len(samples) < 5:
-                            samples.append(dst[:100])
-            return
         lines = []
         for i, (kind, dst, data, _key) in enumerate(batch):
             d = _SQ(os.path.dirname(dst))
@@ -592,7 +554,7 @@ def _write_direct(target_base, items, is_movie, alist_path="", existing=None):
                 lines.append("mkdir -p %s; if [ -e %s ]; then echo SKIP%d; "
                              "elif printf '%%s\\n' %s > %s; then echo OK%d; else echo ERR%d; fi"
                              % (d, _SQ(dst), i, _SQ(data.rstrip("\n")), _SQ(dst), i, i))
-        _code, out, _err = run_shell("\n".join(lines), timeout=600)
+        _code, out, _err = exec_script("\n".join(lines), timeout=600)
         for i, (kind, dst, _data, key) in enumerate(batch):
             if ("OK%d" % i) in out:
                 if kind == "strm":

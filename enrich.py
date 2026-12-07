@@ -7,16 +7,12 @@
 import argparse
 import base64
 import json
-import os
 import sys
 import threading
 import time
 
 import core
 import metadata as M
-
-# Emby 侧媒体根目录（用于应用路径→Emby 路径映射）；settings.apply() 会热更新
-EMBY_MOUNT = os.environ.get("EMBY_MOUNT", "/media")
 
 _lock = threading.Lock()
 
@@ -27,10 +23,11 @@ def log(msg):
 
 def login():
     em = core.Emby()
-    tok = em.login()
-    users = core._req(core.EMBY + "/emby/Users?api_key=" + tok)
-    uid = (users[0].get("Id") if isinstance(users, list) and users else "")
-    return tok, uid
+    res = core._req(core.EMBY + "/emby/Users/authenticatebyname", "POST",
+                    {"Username": em.user, "Pw": em.password},
+                    {"X-Emby-Authorization": 'MediaBrowser Client="chase-drama", Device="dsh", '
+                                             'DeviceId="chase-drama-1", Version="1.0"'})
+    return res.get("AccessToken"), res.get("User", {}).get("Id")
 
 
 def list_series(meta, uid, lib_ids):
@@ -250,12 +247,10 @@ def enrich_movies(lib_ids, limit=0, only_missing=True, quiet=False, item_ids=Non
         _lock.release()
 
 def _emby_path(target_path):
-    """把应用侧路径映射成 Emby 侧路径（两者可能不同，如 /volume_img/xiaoya -> /media）。"""
+    """宿主路径 /volume_img/xiaoya/... 与 Emby 容器 /media/... 互转。"""
     tp = (target_path or "").rstrip("/")
-    root = core.LIBRARY_ROOT.rstrip("/")
-    emb = EMBY_MOUNT.rstrip("/")
-    if root and tp.startswith(root):
-        return emb + tp[len(root):]
+    if tp.startswith("/volume_img/xiaoya"):
+        return "/media" + tp[len("/volume_img/xiaoya"):]
     return tp
 
 
