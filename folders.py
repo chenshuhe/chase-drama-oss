@@ -354,7 +354,8 @@ def _parse_files(files, is_movie):
 
 
 def _stream_url(rel, alist_path=""):
-    base = "http://127.0.0.1:5244/d"
+    import core
+    base = (core.STREAM_BASE or "").rstrip("/")
     parts = [p for p in alist_path.strip("/").split("/") if p] + rel.split("/")
     return base + "/" + "/".join(_q(p) for p in parts)
 

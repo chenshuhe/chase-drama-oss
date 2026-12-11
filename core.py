@@ -13,14 +13,14 @@ ALIST = os.environ.get("ALIST", "http://127.0.0.1:5234")
 ALIST_DB = os.environ.get("ALIST_DB", "/alist_data/data.db")
 EMBY = os.environ.get("EMBY", "http://127.0.0.1:6908")
 EMBY_CFG = os.environ.get("EMBY_CFG", "/strm-sync/sync.db")
-PANSOU = os.environ.get("PANSOU", "http://127.0.0.1:8888")
+PANSOU = os.environ.get("PANSOU", "")
 PANSOU_SOURCES = []   # [{"name": "PanSou-1", "url": "http://..."}]
 CUSTOM_RULES = []     # [{"field","mode","match","action","enabled"}]
 DOCKER_SOCK = os.environ.get("DOCKER_SOCK", "/var/run/docker.sock")
 EMBY_CONTAINER = os.environ.get("EMBY_CONTAINER", "emby")
 LIB_ROOT = os.environ.get("LIB_ROOT", "/volume_img/xiaoya/追剧")
 LIB_PATH = os.environ.get("LIB_PATH", "/media/追剧")
-STREAM_BASE = os.environ.get("STREAM_BASE", "http://127.0.0.1:5244/d")
+STREAM_BASE = os.environ.get("STREAM_BASE", "")
 MOUNT_ROOT = os.environ.get("MOUNT_ROOT", "/追剧")
 SHARE_ROOT = os.environ.get("SHARE_ROOT", "/追剧")
 

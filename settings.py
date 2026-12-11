@@ -99,7 +99,7 @@ GROUPS = [
         "fields": [
             {"key": "PANSOU_SOURCES", "label": "PanSou 服务地址", "type": "list",
              "default": "[]", "placeholder": "http://192.168.1.10:8888",
-             "hint": "可添加多个，例如 http://127.0.0.1:8888 与 http://127.0.0.1:8889。"
+             "hint": "可添加多个，例如 http://192.168.1.10:8888 与 http://192.168.1.11:8888。"
                      "本仓库 docker-compose 内置了可选服务：docker compose --profile search up -d。"},
             {"key": "PANSOU", "label": "PanSou 地址（旧字段兼容）", "type": "url", "default": "",
              "hidden": True},

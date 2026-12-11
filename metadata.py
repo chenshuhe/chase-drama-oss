@@ -11,7 +11,7 @@ import time
 import urllib.request
 
 TMDB_KEY = os.environ.get("TMDB_API_KEY", "")
-TMDB_PROXY = os.environ.get("TMDB_PROXY", "http://127.0.0.1:7890")
+TMDB_PROXY = os.environ.get("TMDB_PROXY", "")
 LANG = "zh-CN"
 
 _opener = None
