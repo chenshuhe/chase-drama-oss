@@ -60,6 +60,21 @@
   .toast { position:fixed; right:20px; top:20px; background:#1f2a3a; border:1px solid #35507a;
            padding:10px 16px; border-radius:10px; display:none; z-index:99; }
 
+  /* ---------- 设置页 ---------- */
+  .sfield { display:flex; flex-direction:column; gap:6px; margin-bottom:16px; }
+  .sflabel { font-size:13px; color:var(--muted); }
+  .sfctrl input, .sfctrl select, .sfctrl textarea { width:100%; max-width:560px; }
+  .sfctrl input[type=checkbox] { width:auto; }
+  textarea { background:#0e1318; border:1px solid var(--line); color:var(--text);
+             padding:8px 11px; border-radius:8px; font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;
+             width:100%; max-width:560px; outline:none; }
+  textarea:focus { border-color:var(--accent); }
+  .lrow { display:flex; gap:8px; margin-bottom:6px; align-items:center; }
+  .lrow input { flex:1; max-width:none; min-width:0; }
+  .sfhint { font-size:12px; }
+  .settings-group h3 { margin-bottom:2px; }
+  .test-out .ok, .test-out .err { font-size:12px; padding:2px 0; }
+
   /* ---------- 手机端 ---------- */
   @media (max-width: 720px) {
     header { padding:10px 12px; gap:8px; flex-wrap:wrap; }
@@ -100,6 +115,7 @@
   <div class="tab" data-tab="folders">影视同步</div>
   <div class="tab" data-tab="search">搜索</div>
   <div class="tab" data-tab="logs">日志</div>
+  <div class="tab" data-tab="settings">设置</div>
 </div>
 <main>
   <section id="tab-shows">
@@ -186,6 +202,22 @@
       </table></div>
     </div>
   </section>
+
+  <section id="tab-settings" style="display:none">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <div>
+          <h3 style="margin:0">可视化配置</h3>
+          <div class="muted" style="font-size:12px">保存后立即生效，无需重启。密钥类字段留空表示不修改。</div>
+        </div>
+        <div class="row">
+          <button class="ghost" onclick="testSettings('all')">全部测试</button>
+          <button class="primary" onclick="saveSettings()">保存并生效</button>
+        </div>
+      </div>
+    </div>
+    <div id="settingsGroups"><div class="card empty">加载中…</div></div>
+  </section>
 </main>
 <div class="mask" id="editMask" style="display:none">
   <div class="modal">
@@ -229,6 +261,7 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   document.getElementById('tab-' + t.dataset.tab).style.display = '';
   if (t.dataset.tab === 'logs') loadLogs();
   if (t.dataset.tab === 'folders') loadFolders();
+  if (t.dataset.tab === 'settings') loadSettings();
 });
 
 function toast(msg, isErr) {
@@ -387,7 +420,13 @@ function renderSearch(d) {
   const info = document.getElementById('searchInfo');
   const res = d.results || {};
   const total = Object.values(res).reduce((a, b) => a + b.length, 0);
-  info.textContent = `共 ${total} 条结果（PanSou 总计 ${d.total}）`;
+  const srcs = d.sources || [];
+  const bad = srcs.filter(s => !s.ok);
+  let line = `共 ${total} 条结果（${srcs.length - bad.length}/${srcs.length} 个源可用`;
+  if (d.hidden) line += `，已按规则隐藏 ${d.hidden} 条`;
+  line += '）';
+  if (bad.length) line += ' 失败源：' + bad.map(s => `${s.name || s.url}（${s.error || '不可用'}）`).join('，');
+  info.textContent = line;
   const box = document.getElementById('searchResults');
   const order = ['quark', 'aliyun', '115'];
   box.innerHTML = order.map(cloud => {
@@ -395,7 +434,7 @@ function renderSearch(d) {
     if (!items.length) return '';
     return `<div class="card"><h3>${PLAT[cloud] || cloud} · ${items.length} 条</h3>` +
       items.map(it => `<div class="item"><div class="main">
-        <div class="note">${esc(it.note || '(无标题)')}</div>
+        <div class="note">${it.boost ? '⭐ ' : ''}${esc(it.note || '(无标题)')}</div>
         <div class="meta">${esc(it.datetime || '')} ${it.password ? '· 提取码 ' + esc(it.password) : ''} · ${esc(it.source || '')}
           <a href="${esc(it.url)}" target="_blank" style="color:#7aa7ff;margin-left:8px">打开</a></div>
         </div>
@@ -573,6 +612,147 @@ async function loadLogs() {
        <td class="${l.level === 'ERROR' ? 'err' : (l.level === 'WARN' ? 'warn' : 'ok')}">${esc(l.level)}</td>
        <td style="word-break:break-all">${esc(l.message)}</td></tr>`).join('');
   } catch (e) {}
+}
+
+// ---------------- 设置页 ----------------
+let _settingsGroups = [];
+
+async function loadSettings() {
+  try {
+    const d = await api('/api/settings');
+    _settingsGroups = d.groups || [];
+    renderSettings();
+  } catch (e) { toast('加载设置失败: ' + e.message, true); }
+}
+
+function renderSettings() {
+  const box = document.getElementById('settingsGroups');
+  box.innerHTML = _settingsGroups.map(g => {
+    const fields = g.fields.map(fieldHtml).join('');
+    return `<div class="card settings-group" data-group="${esc(g.id)}">
+      <div class="row" style="justify-content:space-between;align-items:flex-start">
+        <div style="min-width:0">
+          <h3>${esc(g.title)}</h3>
+          <div class="muted" style="font-size:12px;margin-bottom:10px">${esc(g.desc || '')}</div>
+        </div>
+        ${g.test ? `<button class="ghost" onclick="testSettings('${esc(g.test)}', this)">测试连接</button>` : ''}
+      </div>
+      <div class="settings-fields">${fields}</div>
+      <div class="test-out"></div>
+    </div>`;
+  }).join('') || '<div class="card empty">没有可配置项</div>';
+  // 回填复杂控件
+  for (const g of _settingsGroups) for (const f of g.fields) {
+    const el = document.getElementById('sf_' + f.key);
+    if (!el) continue;
+    if (f.type === 'list') fillList(el, f.value);
+    else if (f.type === 'json') el.value = f.value || '[]';
+  }
+}
+
+function fieldHtml(f) {
+  const id = 'sf_' + f.key;
+  let ctrl;
+  if (f.type === 'bool') {
+    ctrl = `<input type="checkbox" id="${id}" ${String(f.value) === '1' ? 'checked' : ''}>`;
+  } else if (f.type === 'select') {
+    ctrl = `<select id="${id}">` + (f.options || []).map(o =>
+      `<option value="${esc(o[0])}" ${String(o[0]) === String(f.value) ? 'selected' : ''}>${esc(o[1])}</option>`).join('') + '</select>';
+  } else if (f.type === 'list') {
+    ctrl = `<div class="list-box" id="${id}"></div>
+      <div><button class="ghost" onclick="addListItem('${id}')">＋ 添加</button></div>`;
+  } else if (f.type === 'json') {
+    ctrl = `<textarea id="${id}" rows="6" spellcheck="false"></textarea>`;
+  } else {
+    const typ = f.secret ? 'password' : (f.type === 'int' ? 'number' : 'text');
+    const ph = f.secret ? (f.has_value ? '已设置，留空表示不修改' : '未设置') : (f.placeholder || '');
+    ctrl = `<input type="${typ}" id="${id}" value="${esc(f.secret ? '' : (f.value || ''))}" placeholder="${esc(ph)}">`;
+  }
+  const srcLabel = {database: '已保存', env: '环境变量', default: '默认值'}[f.source] || f.source;
+  return `<div class="sfield">
+    <label class="sflabel" for="${id}">${esc(f.label)}</label>
+    <div class="sfctrl">${ctrl}</div>
+    ${f.hint ? `<div class="muted sfhint">${esc(f.hint)}</div>` : ''}
+    <div class="muted sfhint">来源：${esc(srcLabel)}${f.source === 'database' ? ` <a href="javascript:;" class="link" onclick="clearSetting('${f.key}', '${esc(f.label)}')">清除已保存值</a>` : ''}</div>
+  </div>`;
+}
+
+function fillList(box, val) {
+  let arr = [];
+  try { arr = JSON.parse(val || '[]'); } catch (e) {}
+  if (!Array.isArray(arr)) arr = [];
+  box.innerHTML = '';
+  arr.forEach(u => addListRow(box, u));
+}
+
+function addListRow(box, u) {
+  const row = document.createElement('div');
+  row.className = 'lrow';
+  row.innerHTML = `<input type="text" value="${esc(u || '')}" placeholder="http://host:port">
+    <button class="ghost danger" title="删除" onclick="this.parentNode.remove()">✕</button>`;
+  box.appendChild(row);
+}
+
+function addListItem(id) {
+  const box = document.getElementById(id);
+  if (box) { addListRow(box, ''); box.lastChild.querySelector('input').focus(); }
+}
+
+function collectSettings() {
+  const values = {};
+  for (const g of _settingsGroups) for (const f of g.fields) {
+    const el = document.getElementById('sf_' + f.key);
+    if (!el) continue;
+    let v;
+    if (f.type === 'bool') v = el.checked ? '1' : '0';
+    else if (f.type === 'list') {
+      v = JSON.stringify([...el.querySelectorAll('input')].map(i => i.value.trim()).filter(Boolean));
+    } else if (f.type === 'json') {
+      v = (el.value || '').trim() || '[]';
+      try { JSON.parse(v); } catch (e) { throw new Error(f.label + ' 不是合法 JSON'); }
+    } else v = (el.value || '').trim();
+    if (f.secret && v === '') continue;  // 留空 = 不修改
+    values[f.key] = v;
+  }
+  return values;
+}
+
+async function clearSetting(key, label) {
+  if (!confirm('清除「' + label + '」的已保存值？将回落到环境变量或默认值。')) return;
+  try {
+    await api('/api/settings', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({values: {[key]: null}})});
+    toast('已清除');
+    await loadSettings();
+  } catch (e) { toast('清除失败: ' + e.message, true); }
+}
+
+async function saveSettings() {
+  try {
+    const values = collectSettings();
+    await api('/api/settings', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({values})});
+    toast('已保存，立即生效');
+    await loadSettings();
+    loadStatus();
+  } catch (e) { toast('保存失败: ' + e.message, true); }
+}
+
+async function testSettings(target, btn) {
+  try {
+    let values = {};
+    try { values = collectSettings(); } catch (e) {}
+    const d = await api('/api/settings/test', {method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({target, values})});
+    const res = d.results || [];
+    const html = res.map(r => `<div class="${r.ok ? 'ok' : 'err'}">${r.ok ? '✔' : '✘'} ${esc(r.target)}：${esc(r.msg)}</div>`).join('');
+    const group = btn && btn.closest('.settings-group');
+    if (group) group.querySelector('.test-out').innerHTML = html;
+    else toast(res.map(r => `${r.target}：${r.msg}`).join('；'), res.some(r => !r.ok));
+  } catch (e) { toast('测试失败: ' + e.message, true); }
 }
 
 loadShows();

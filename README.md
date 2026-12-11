@@ -34,8 +34,26 @@
 docker compose --profile search up -d
 ```
 
-然后在网页「设置 → 网盘搜索」把地址填成 `http://pansou:8888` 并点「测试连接」。
-如果你已经有现成的 PanSou 实例，直接填它的地址即可（例如 `http://192.168.1.10:8888`）。
+然后在网页「设置 → 网盘搜索」添加地址 `http://pansou:8888` 并点「测试连接」。
+如果你已经有现成的 PanSou 实例，直接添加它的地址即可（例如 `http://192.168.1.10:8888`）。
+
+**多源**：可以在同一分组里添加多个 PanSou 地址，搜索时会并发请求所有源、按链接去重合并；
+单个源连不上不影响其它源，「搜索」页会标出失败的是哪个源。旧版单地址 `PANSOU` 变量仍然兼容。
+
+### 自定义（可选）
+
+「设置 → 自定义」分组提供两个扩展点：
+
+- **自定义搜索源**：与 PanSou 接口兼容（`/api/search`、`/api/health`）的其它搜索服务，会与上面的 PanSou 源合并使用。
+- **自定义规则**：JSON 数组，按关键词或正则对搜索结果做过滤/加权，规则同时作用于「搜索」页和自动订阅候选：
+  ```json
+  [
+    {"name": "去广告", "field": "note", "mode": "keyword", "match": "广告", "action": "hide"},
+    {"name": "夸克加权", "field": "url", "mode": "regex", "match": "pan.quark.cn", "action": "boost"}
+  ]
+  ```
+  `field` 取 `note` / `url` / `source`；`mode` 取 `keyword` / `regex`；`action` 取 `hide`（隐藏）/ `boost`（置顶加权）。
+  保存前会做 JSON 与规则字段校验，非法条目会被拒绝。
 
 ## 前提
 
@@ -75,7 +93,8 @@ docker compose up -d --build
 | Alist | 地址 / 后台 Token / 旧版数据库路径（带连通性测试） |
 | 媒体路径与写文件 | `LIBRARY_ROOT`、`LIB_PATH`、`STREAM_BASE`、`WRITE_MODE` 等 |
 | TMDB 元数据 | API Key / 代理（带连通性测试） |
-| 网盘搜索（可选） | PanSou 地址（未配置时自动隐藏相关提示，不影响影视同步） |
+| 网盘搜索（可选） | 多个 PanSou 地址，逐个测试；单源失败不影响其它源 |
+| 自定义 | 自定义搜索源、过滤/加权规则（JSON，保存时校验） |
 | 高级 | 命名模板、自动选优阈值 |
 
 密钥类字段（Emby API Key、Alist Token、TMDB Key 等）不会回传到浏览器；留空表示「不修改」。
@@ -103,7 +122,7 @@ docker compose up -d --build
 | `DB_PATH` | `/data/chase.db` | SQLite 数据库位置 |
 | `TMDB_API_KEY` | 空 | TMDB API Key |
 | `TMDB_PROXY` | 空 | 访问 TMDB 的代理 |
-| `PANSOU` | 空 | 可选，网盘搜索接口地址 |
+| `PANSOU_SOURCES` | 空 | 可选，JSON 数组，多个 PanSou 地址（如 `["http://a:8888","http://b:8888"]`）；旧 `PANSOU` 单地址仍兼容 |
 | `CHASE_ENABLED` | `1` | 设为 `0` 隐藏「追剧」页，只保留影视同步 |
 
 ## 目录结构
@@ -128,7 +147,7 @@ templates/      index.html / pending.html
 - **未匹配页条目改名后仍搜不到**：试试英文名或带年份（如 `The Matrix 1999`）。
 - **改了地址后没生效**：到「设置」页确认保存成功（保存后立即生效，无需重启）；若仍不对，看「日志」页是否有连接报错。
 - **不想用追剧，只要 strm 同步**：在「设置 → 基础」关闭「启用追剧功能」，或把 `CHASE_ENABLED` 设为 `0`。
-- **没有 PanSou 能用搜索吗**：不能，搜索依赖 PanSou；但影视同步不依赖它。
+- **没有 PanSou 能用搜索吗**：不能，搜索依赖至少一个 PanSou 源；但影视同步不依赖它。多源时单源故障不影响搜索，页面会标出失败源。
 
 ## License
 

@@ -7,6 +7,7 @@
 
 注意：DB_PATH、PORT 属于启动参数，不在本模块管理，改动需重启容器。
 """
+import json
 import os
 import sqlite3
 import threading
@@ -93,12 +94,30 @@ GROUPS = [
     },
     {
         "id": "pansou", "title": "网盘搜索（PanSou，可选）", "test": "pansou",
-        "desc": "可选组件。用于「搜索」页与追剧的自动订阅/自动换源；不部署也不影响影视同步。",
+        "desc": "可选组件。用于「搜索」页与追剧的自动订阅/自动换源；可配置多个 PanSou 源，"
+                "搜索结果会按链接去重合并，单个源失败不影响其它源。",
         "fields": [
-            {"key": "PANSOU", "label": "PanSou 服务地址", "type": "url", "default": "",
-             "placeholder": "http://pansou:8888 或 http://192.168.1.10:8888",
-             "hint": "本仓库 docker-compose 内置了可选服务：docker compose --profile search up -d，"
-                     "然后这里填 http://pansou:8888。"},
+            {"key": "PANSOU_SOURCES", "label": "PanSou 服务地址", "type": "list",
+             "default": "[]", "placeholder": "http://192.168.1.10:8888",
+             "hint": "可添加多个，例如 http://127.0.0.1:8888 与 http://127.0.0.1:8889。"
+                     "本仓库 docker-compose 内置了可选服务：docker compose --profile search up -d。"},
+            {"key": "PANSOU", "label": "PanSou 地址（旧字段兼容）", "type": "url", "default": "",
+             "hidden": True},
+        ],
+    },
+    {
+        "id": "custom", "title": "自定义", "test": "",
+        "desc": "高级扩展：追加自定义搜索源、配置搜索结果的过滤/加权规则。保存后即时生效。",
+        "fields": [
+            {"key": "CUSTOM_SOURCES", "label": "自定义搜索源", "type": "list",
+             "default": "[]", "placeholder": "http://192.168.1.10:9000",
+             "hint": "与 PanSou 接口兼容的搜索服务（/api/search 与 /api/health），会与上面的 PanSou 源合并使用。"},
+            {"key": "CUSTOM_RULES", "label": "自定义规则", "type": "json",
+             "default": "[]",
+             "hint": "JSON 数组，每条规则：{\"name\":\"去广告\",\"field\":\"note\","
+                     "\"mode\":\"keyword\",\"match\":\"广告\",\"action\":\"hide\"}。"
+                     "field: note/url/source；mode: keyword/regex；action: hide（隐藏）/ boost（置顶加权）。"
+                     "规则同时作用于「搜索」结果与自动订阅候选。"},
         ],
     },
     {
@@ -169,12 +188,73 @@ def resolved():
             out[key] = db[key] if db[key] is not None else ""
         else:
             out[key] = os.environ.get(f.get("env", key), f.get("default", ""))
+    # 旧版单地址 PANSOU 兼容：新字段为空时回落到旧值（DB > 环境变量）
+    if not _parse_list(out.get("PANSOU_SOURCES")):
+        legacy = (db.get("PANSOU") or os.environ.get("PANSOU") or "").strip()
+        out["PANSOU_SOURCES"] = json.dumps([legacy]) if legacy else "[]"
     return out
 
 
 def get(key, default=None):
     v = resolved().get(key)
     return default if v is None else v
+
+
+def _parse_list(raw):
+    """list 类型统一解析成字符串数组。"""
+    if isinstance(raw, (list, tuple)):
+        arr = raw
+    else:
+        try:
+            arr = json.loads(raw or "[]")
+        except (TypeError, ValueError):
+            arr = []
+    out = []
+    for it in arr:
+        u = str(it or "").strip()
+        if u:
+            out.append(u)
+    return out
+
+
+def _parse_rules(raw):
+    """json 类型规则：返回清洗后的规则数组；非法条目忽略。"""
+    if isinstance(raw, (list, tuple)):
+        arr = raw
+    else:
+        try:
+            arr = json.loads(raw or "[]")
+        except (TypeError, ValueError):
+            arr = []
+    out = []
+    for it in arr:
+        if not isinstance(it, dict):
+            continue
+        match = str(it.get("match") or "").strip()
+        if not match:
+            continue
+        mode = str(it.get("mode") or "keyword").strip().lower()
+        action = str(it.get("action") or "hide").strip().lower()
+        field = str(it.get("field") or "note").strip().lower()
+        if mode not in ("keyword", "regex") or action not in ("hide", "boost") \
+                or field not in ("note", "url", "source"):
+            continue
+        out.append({"name": str(it.get("name") or "").strip() or match[:24],
+                    "enabled": bool(it.get("enabled", True)),
+                    "field": field, "mode": mode, "match": match, "action": action})
+    return out
+
+
+def sources_from(mapping):
+    """从字符串配置映射里解析出去重后的搜索源列表。"""
+    urls = []
+    for u in _parse_list(mapping.get("PANSOU_SOURCES")):
+        if u not in urls:
+            urls.append(u)
+    for u in _parse_list(mapping.get("CUSTOM_SOURCES")):
+        if u not in urls:
+            urls.append(u)
+    return urls
 
 
 def get_bool(key):
@@ -215,6 +295,33 @@ def _validate_one(key, raw):
         allowed = [o[0] for o in f.get("options") or []]
         if val not in allowed:
             return None, f"{f['label']} 取值不合法"
+    if typ in ("list", "json"):
+        try:
+            arr = json.loads(val or "[]")
+        except ValueError:
+            return None, f"{f['label']} 需要是合法的 JSON 数组"
+        if not isinstance(arr, list):
+            return None, f"{f['label']} 需要是 JSON 数组"
+        if typ == "list":
+            clean = []
+            for it in arr:
+                u = str(it or "").strip()
+                if not u:
+                    continue
+                if not (u.startswith("http://") or u.startswith("https://")):
+                    return None, f"{f['label']} 里的地址需要以 http:// 或 https:// 开头"
+                u = u.rstrip("/")
+                if u not in clean:
+                    clean.append(u)
+            return json.dumps(clean, ensure_ascii=False), None
+        # json 规则
+        rules = _parse_rules(arr)
+        if len(rules) != len(arr):
+            # 允许空数组；有条目被忽略说明格式不对
+            bad = [it for it in arr if not isinstance(it, dict) or not str(it.get("match") or "").strip()]
+            if len(rules) != len(arr) and (bad or len(rules) == 0):
+                return None, f"{f['label']} 有规则缺少 match 或 action/mode/field 不合法"
+        return json.dumps(rules, ensure_ascii=False), None
     if key in ("EMBY_URL", "ALIST_URL") and not val:
         return None, f"{f['label']} 不能为空"
     return val, None
@@ -229,6 +336,8 @@ def save(values):
         if key not in FIELDS:
             continue
         f = FIELDS[key]
+        if f.get("type") in ("list", "json") and not isinstance(raw, str):
+            raw = json.dumps(raw, ensure_ascii=False)
         # 密钥留空表示「不修改」，避免页面回填时把已存的密钥清空
         if f.get("secret") and raw is not None and str(raw).strip() == "":
             continue
@@ -282,7 +391,10 @@ def apply():
     core.EMBY_API_KEY = (v.get("EMBY_API_KEY") or "").strip()
     core.EMBY_USER = v.get("EMBY_USER") or "admin"
     core.EMBY_PASS = v.get("EMBY_PASS") or ""
-    core.PANSOU = (v.get("PANSOU") or "").rstrip("/")
+    srcs = [{"name": "PanSou-%d" % (i + 1), "url": u} for i, u in enumerate(sources_from(v))]
+    core.PANSOU_SOURCES = srcs
+    core.CUSTOM_RULES = _parse_rules(v.get("CUSTOM_RULES"))
+    core.PANSOU = srcs[0]["url"] if srcs else ""
     core.DOCKER_SOCK = sock
     core.EMBY_CONTAINER = v.get("EMBY_CONTAINER") or "emby"
     core.WRITE_MODE = write_mode
@@ -365,7 +477,6 @@ def test(target, values=None):
 
     alist = (merged.get("ALIST_URL") or "").rstrip("/")
     emby = (merged.get("EMBY_URL") or "").rstrip("/")
-    pansou = (merged.get("PANSOU") or "").rstrip("/")
     tmdb_key = (merged.get("TMDB_API_KEY") or "").strip()
     proxy = (merged.get("TMDB_PROXY") or "").strip()
     targets = ["alist", "emby", "tmdb", "pansou"] if target in (None, "", "all") else [target]
@@ -418,19 +529,24 @@ def test(target, values=None):
             except Exception as exc:
                 out.append({"target": t, "ok": False, "msg": _err_text(exc)})
         elif t == "pansou":
-            if not pansou:
+            srcs = sources_from(merged)
+            if not srcs:
                 out.append({"target": t, "ok": target in (None, "", "all"),
                             "msg": "未配置（可选组件，不影响影视同步）"})
                 continue
-            try:
-                status, data = _http_json(pansou + "/api/health")
-                if data.get("status") == "ok":
-                    out.append({"target": t, "ok": True,
-                                "msg": f"PanSou 正常（插件 {data.get('plugin_count', 0)} 个）"})
-                else:
-                    out.append({"target": t, "ok": False, "msg": "PanSou 有响应但状态异常"})
-            except Exception as exc:
-                out.append({"target": t, "ok": False, "msg": _err_text(exc)})
+            details = []
+            any_ok = False
+            for u in srcs:
+                try:
+                    status, data = _http_json(u + "/api/health")
+                    if data.get("status") == "ok":
+                        any_ok = True
+                        details.append(f"{u} 正常（插件 {data.get('plugin_count', 0)} 个）")
+                    else:
+                        details.append(f"{u} 有响应但状态异常")
+                except Exception as exc:
+                    details.append(f"{u} 失败：{_err_text(exc)}")
+            out.append({"target": t, "ok": any_ok, "msg": "；".join(details)})
         else:
             out.append({"target": t, "ok": False, "msg": "未知测试目标"})
 

@@ -2,6 +2,7 @@
 import http.client
 import json
 import os
+import re
 import socket
 import sqlite3
 import time
@@ -13,6 +14,8 @@ ALIST_DB = os.environ.get("ALIST_DB", "/alist_data/data.db")
 EMBY = os.environ.get("EMBY", "http://127.0.0.1:6908")
 EMBY_CFG = os.environ.get("EMBY_CFG", "/strm-sync/sync.db")
 PANSOU = os.environ.get("PANSOU", "http://127.0.0.1:8888")
+PANSOU_SOURCES = []   # [{"name": "PanSou-1", "url": "http://..."}]
+CUSTOM_RULES = []     # [{"field","mode","match","action","enabled"}]
 DOCKER_SOCK = os.environ.get("DOCKER_SOCK", "/var/run/docker.sock")
 EMBY_CONTAINER = os.environ.get("EMBY_CONTAINER", "emby")
 LIB_ROOT = os.environ.get("LIB_ROOT", "/volume_img/xiaoya/追剧")
@@ -419,14 +422,109 @@ class Emby:
 
 
 # ---------------------------------------------------------------- PanSou
+def _pansou_sources():
+    """解析当前生效的搜索源，去重；没配 PANSOU_SOURCES 时回落到旧 PANSOU。"""
+    out = []
+    for s in PANSOU_SOURCES or []:
+        if isinstance(s, dict):
+            url = str(s.get("url") or "").strip().rstrip("/")
+            name = str(s.get("name") or "").strip() or url
+        else:
+            url = str(s or "").strip().rstrip("/")
+            name = url
+        if url:
+            out.append({"name": name, "url": url})
+    if not out and PANSOU:
+        out.append({"name": PANSOU, "url": PANSOU.rstrip("/")})
+    seen = set()
+    res = []
+    for s in out:
+        if s["url"] not in seen:
+            seen.add(s["url"])
+            res.append(s)
+    return res
+
+
+def _rule_hit(rule, item):
+    val = str(item.get(rule.get("field") or "note") or "")
+    match = str(rule.get("match") or "")
+    if not match:
+        return False
+    if rule.get("mode") == "regex":
+        try:
+            return re.search(match, val) is not None
+        except re.error:
+            return False
+    return match.lower() in val.lower()
+
+
+def _apply_custom_rules(items):
+    """按自定义规则隐藏/加权排序搜索结果，返回 (新列表, 隐藏条数)。"""
+    rules = [r for r in (CUSTOM_RULES or []) if r.get("enabled", True)]
+    if not rules:
+        return items, 0
+    kept = []
+    hidden = 0
+    for it in items:
+        drop = False
+        boost = False
+        for r in rules:
+            if not _rule_hit(r, it):
+                continue
+            if r.get("action") == "hide":
+                drop = True
+                break
+            boost = True
+        if drop:
+            hidden += 1
+            continue
+        if boost:
+            it = dict(it)
+            it["_boost"] = True
+        kept.append(it)
+    kept.sort(key=lambda x: 0 if x.get("_boost") else 1)
+    return kept, hidden
+
+
 def pansou_search(kw, cloud_types="quark,aliyun,115", timeout=40):
+    """多源搜索：合并去重（按链接），单源失败不影响其它源。"""
+    srcs = _pansou_sources()
+    if not srcs:
+        raise RuntimeError("未配置 PanSou 搜索源（可选组件，可在「设置」里添加）")
     q = urllib.parse.urlencode({"kw": kw, "cloud_types": cloud_types, "res": "merge"})
-    res = _req(f"{PANSOU}/api/search?{q}", timeout=timeout)
-    if res.get("code") != 0:
-        raise RuntimeError(res.get("message") or "搜索失败")
-    data = res.get("data") or {}
-    merged = data.get("merged_by_type") or {}
-    return {"total": data.get("total") or 0, "results": merged}
+    merged = {}
+    statuses = []
+    for s in srcs:
+        try:
+            res = _req(f"{s['url']}/api/search?{q}", timeout=timeout)
+            if res.get("code") != 0:
+                statuses.append({**s, "ok": False, "count": 0,
+                                 "error": str(res.get("message") or "返回异常")[:120]})
+                continue
+            data = res.get("data") or {}
+            by_type = data.get("merged_by_type") or {}
+            n = 0
+            for cloud, items in by_type.items():
+                bucket = merged.setdefault(cloud, [])
+                seen = {x.get("url") for x in bucket if x.get("url")}
+                for it in items or []:
+                    u = it.get("url")
+                    if u and u in seen:
+                        continue
+                    if u:
+                        seen.add(u)
+                    bucket.append(it)
+                    n += 1
+            statuses.append({**s, "ok": True, "count": n})
+        except Exception as exc:
+            statuses.append({**s, "ok": False, "count": 0, "error": str(exc)[:120]})
+    hidden = 0
+    for cloud in list(merged):
+        kept, hid = _apply_custom_rules(merged[cloud])
+        hidden += hid
+        merged[cloud] = kept
+    total = sum(len(v) for v in merged.values())
+    return {"total": total, "results": merged, "sources": statuses, "hidden": hidden}
 
 
 def detect_platform(url):

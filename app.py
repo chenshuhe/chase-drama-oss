@@ -21,6 +21,7 @@ import quark
 import metadata
 import tidy
 import quality
+import settings
 from core import (Alist, Emby, LIB_PATH, LIB_ROOT, MOUNT_ROOT, SHARE_ROOT,
                   STREAM_BASE, detect_platform, exec_script, pansou_search,
                   parse_share_url, share_url)
@@ -36,6 +37,51 @@ _show_lock = threading.Lock()
 
 alist = Alist()
 emby = Emby()
+
+
+def _reload_runtime():
+    """设置保存后，把配置同步到 core/app 模块的全局变量（立即生效）。"""
+    settings.apply()
+    import core
+    global LIB_PATH, LIB_ROOT, STREAM_BASE
+    LIB_PATH = core.LIB_PATH
+    LIB_ROOT = core.LIB_ROOT
+    STREAM_BASE = core.STREAM_BASE
+
+
+def _settings_payload():
+    vals = settings.resolved()
+    stored = settings.stored()
+    groups = []
+    for g in settings.GROUPS:
+        fields = []
+        for f in g["fields"]:
+            key = f["key"]
+            if f.get("hidden"):
+                continue
+            env_name = f.get("env", key)
+            if key in stored:
+                src = "database"
+            elif os.environ.get(env_name):
+                src = "env"
+            else:
+                src = "default"
+            item = {"key": key, "label": f["label"], "type": f.get("type", "text"),
+                    "value": vals.get(key, ""), "source": src,
+                    "placeholder": f.get("placeholder", ""),
+                    "hint": f.get("hint", "")}
+            if f.get("secret"):
+                item["secret"] = True
+                item["has_value"] = bool(vals.get(key))
+                item["value"] = ""
+            for opt in ("options", "min", "max", "default"):
+                if opt in f:
+                    item[opt] = f[opt]
+            fields.append(item)
+        groups.append({"id": g["id"], "title": g["title"],
+                       "desc": g.get("desc", ""), "test": g.get("test", ""),
+                       "fields": fields})
+    return groups
 
 
 # ---------------------------------------------------------------- DB
@@ -1648,6 +1694,30 @@ def api_sync_all():
     return jsonify({"ok": True})
 
 
+@app.route("/api/settings", methods=["GET"])
+def api_settings_get():
+    return jsonify({"ok": True, "groups": _settings_payload()})
+
+
+@app.route("/api/settings", methods=["POST"])
+def api_settings_save():
+    body = request.get_json(silent=True) or {}
+    values = body.get("values") or {}
+    ok, msg = settings.save(values)
+    if not ok:
+        return jsonify({"ok": False, "msg": msg}), 400
+    _reload_runtime()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/settings/test", methods=["POST"])
+def api_settings_test():
+    body = request.get_json(silent=True) or {}
+    target = body.get("target") or "all"
+    results = settings.test(target, body.get("values") or {})
+    return jsonify({"ok": True, "results": results})
+
+
 @app.route("/api/search")
 def api_search():
     kw = (request.args.get("kw") or "").strip()
@@ -1665,8 +1735,11 @@ def api_search():
             "password": it.get("password") or "",
             "datetime": (it.get("datetime") or "")[:10],
             "source": it.get("source") or "",
+            "boost": bool(it.get("_boost")),
         } for it in items]
-    return jsonify({"ok": True, "total": data["total"], "results": out})
+    return jsonify({"ok": True, "total": data["total"], "results": out,
+                    "sources": data.get("sources") or [],
+                    "hidden": data.get("hidden", 0)})
 
 
 @app.route("/api/logs")
@@ -1684,8 +1757,15 @@ def api_status():
     total = conn.execute("SELECT COUNT(*) c FROM shows").fetchone()["c"]
     enabled = conn.execute("SELECT COUNT(*) c FROM shows WHERE enabled=1").fetchone()["c"]
     conn.close()
+    try:
+        import core as _core
+        _srcs = _core._pansou_sources()
+    except Exception:
+        _srcs = []
     return jsonify({"total": total, "enabled": enabled, "state": _state,
-                    "time": now()})
+                    "time": now(), "pansou_sources": len(_srcs),
+                    "chase_enabled": settings.resolved().get("CHASE_ENABLED", "1"),
+                    "write_mode": settings.resolved().get("WRITE_MODE", "")})
 
 
 
@@ -1948,6 +2028,11 @@ def alist_patch_loop():
 
 
 def bootstrap():
+    try:
+        settings.init(DB_PATH)
+        _reload_runtime()
+    except Exception as exc:
+        log(f"设置初始化失败（继续用默认/环境变量）: {exc}", "WARN")
     init_db()
     try:
         conn = get_db()
@@ -1967,7 +2052,11 @@ def bootstrap():
     except Exception as exc:
         log(f"Emby 库检查失败: {exc}", "WARN")
     threading.Thread(target=scheduler_loop, daemon=True).start()
-    threading.Thread(target=alist_patch_loop, daemon=True).start()
+    try:
+        import alist_patch  # noqa: F401  可选模块（仅 g-box 播放补丁）
+        threading.Thread(target=alist_patch_loop, daemon=True).start()
+    except Exception:
+        pass
     threading.Thread(target=optimize_loop, daemon=True).start()
     threading.Thread(target=folders.scheduler_loop, args=(DB_PATH,), daemon=True).start()
     threading.Thread(target=enrich.enrich_missing_loop, args=(app,), daemon=True).start()
