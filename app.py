@@ -436,14 +436,12 @@ def _show_sources(show_id):
     return rows
 
 
-def _ensure_source_storage(src):
-    """确保某个补充源的 Alist 挂载存在，返回 storage_id。"""
+def _ensure_source_storage(src, force=False):
+    """确保某个补充源的 Alist 挂载存在，返回 storage_id。force 时重建挂载。"""
     mp = src.get("mount_path") or ""
     st = alist.find_storage(mp)
-    if st and st.get("status") == "work":
-        return st.get("id")
-    st = alist.find_storage(mp)
-    if st and str(src.get("storage_id")) == str(st.get("id")):
+    if st and not force and (st.get("status") == "work"
+                             or str(src.get("storage_id")) == str(st.get("id"))):
         return st.get("id")
     if st:
         try:
@@ -459,10 +457,12 @@ def _ensure_source_storage(src):
     else:
         raise RuntimeError(f"暂不支持补充源平台: {src.get('platform')}")
     sid = alist.create_storage(mp, driver, addition)
+    ok = False
     for _ in range(10):
         time.sleep(2)
         try:
             alist.list_dir(mp, per_page=1)
+            ok = True
             break
         except Exception:
             continue
@@ -470,6 +470,8 @@ def _ensure_source_storage(src):
     conn.execute("UPDATE show_sources SET storage_id=? WHERE id=?", (sid, src["id"]))
     conn.commit()
     conn.close()
+    if not ok:
+        raise RuntimeError(f"挂载 {mp} 初始化后仍无法列出目录（分享失效或网盘限流）")
     return sid
 
 
@@ -568,12 +570,26 @@ def _supplementary_items(show, show_id, have):
     except Exception:
         guide = {}
     out_items, out_videos, added = [], [], 0
+
+    def _source_videos(src):
+        """列出补充源里的视频；失败会抛出带原因的异常。"""
+        _ensure_source_storage(src)
+        files = alist.walk(src["mount_path"], deadline=45,
+                           on_log=lambda m: log(m, "WARN", show_id))
+        vids = [(rel, sz) for rel, sz in files
+                if any(rel.lower().endswith(e) for e in naming.VIDEO_EXT)]
+        if not vids:
+            raise RuntimeError("挂载未返回任何视频文件")
+        return vids
+
     for r in rows:
         try:
-            _ensure_source_storage(r)
-            files = alist.walk(r["mount_path"], deadline=240)
-            vids = [(rel, sz) for rel, sz in files
-                    if any(rel.lower().endswith(e) for e in naming.VIDEO_EXT)]
+            try:
+                vids = _source_videos(r)
+            except Exception as exc:
+                log(f"补充源 {r['share_id']} 读取失败: {exc}；自动重建挂载后重试", "WARN", show_id)
+                _ensure_source_storage(r, force=True)
+                vids = _source_videos(r)
             parsed = naming.parse_files(show["name"], vids)
             if guide:
                 parsed, _mk, _dt = naming.remap_with_guide(show["name"], parsed, guide)
@@ -589,7 +605,7 @@ def _supplementary_items(show, show_id, have):
                     out_items.append((have[k][1], make_url(r["mount_path"], rel), True))
                     out_videos.append((rel, size))
         except Exception as exc:
-            log(f"补充源 {r['share_id']} 合并失败: {exc}", "WARN", show_id)
+            log(f"补充源 {r['share_id']} 不可用（{str(exc)[:100]}），本次跳过", "ERROR", show_id)
     return (out_items, out_videos, added) if out_items else None
 
 
