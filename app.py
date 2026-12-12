@@ -131,6 +131,14 @@ def init_db():
         note TEXT,
         created_at TEXT
     );
+    CREATE TABLE IF NOT EXISTS episode_map (
+        show_id INTEGER NOT NULL,
+        rel TEXT NOT NULL,
+        season INTEGER NOT NULL,
+        episode INTEGER NOT NULL,
+        updated_at TEXT,
+        PRIMARY KEY (show_id, rel)
+    );
     CREATE TABLE IF NOT EXISTS pending_movies (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT,
@@ -1141,6 +1149,26 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
             if len(_uniq) != len(parsed):
                 log(f"同源视频去重：{len(parsed)} -> {len(_uniq)}", "INFO", show_id)
             parsed = _uniq
+            # 手动集数绑定：用户显式映射的文件直接采用，其余文件再走自动对齐
+            _manual = {}
+            try:
+                _mc = get_db()
+                for _r in _mc.execute("SELECT rel, season, episode FROM episode_map WHERE show_id=?",
+                                      (show_id,)).fetchall():
+                    _manual[_r[0]] = (int(_r[1]), int(_r[2]))
+                _mc.close()
+            except Exception:
+                _manual = {}
+            _mapped_items = []
+            if _manual:
+                _rest = []
+                for _it in parsed:
+                    if _it[3] in _manual:
+                        _mapped_items.append((_manual[_it[3]][0], _manual[_it[3]][1],
+                                              _it[2], _it[3], _it[4]))
+                    else:
+                        _rest.append(_it)
+                parsed = _rest
             # TMDB 集数对齐（可选开关 TMDB_GUIDE=off|auto|on；off 时完全沿用原文件名解析）
             _gm = _guide_mode()
             if _gm in ("auto", "on") and kind == "tv":
@@ -1161,6 +1189,12 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                         log("TMDB 集数对齐：暂无剧集指南，保持原文件名解析", "INFO", show_id)
                 except Exception as _e:
                     log(f"TMDB 集数对齐失败（按原逻辑）: {_e}", "WARN", show_id)
+            if _mapped_items:
+                _best = {(p[0], p[1]): p for p in parsed}
+                for p in _mapped_items:
+                    _best[(p[0], p[1])] = p
+                parsed = list(_best.values())
+                log(f"手动集数绑定：{len(_mapped_items)} 个文件按手动映射写入", "INFO", show_id)
             # 沿用磁盘上已有文件路径（tidy 改成 TMDB 标题后，避免下次同步又写回源文件名）；
             # 同时记下每个旧 strm 当前指向的 URL、以及本次网盘清单的大小，用于清晰度替换判断。
             existing = {}
@@ -1504,6 +1538,8 @@ def api_bind(sid):
     old_mode = show.get("mode") or "share"
     old_fid = show.get("dest_fid")
     tid = int(tmdb.get("id") or 0) or None
+    defer = bool(data.get("defer"))
+    conn.execute("DELETE FROM episode_map WHERE show_id=?", (sid,))
     conn.execute(
         "UPDATE shows SET platform=?, share_id=?, share_pwd=?, enabled=1, "
         "needs_rebuild=1, mode='share', storage_id=NULL, dest_fid=NULL, "
@@ -1524,8 +1560,104 @@ def api_bind(sid):
         except Exception:
             pass
     log(f"手动绑定：{platform} {share_id}，TMDB「{tmdb.get('name') or (tid or '-')}」", "OK", sid)
+    if defer:
+        return jsonify({"ok": True, "msg": "已保存，请设置集数映射"})
     threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
     return jsonify({"ok": True, "msg": "已绑定，正在生成 strm 并同步到 Emby"})
+
+
+def _episode_plan(show):
+    """扫描当前挂载，给出网盘文件、TMDB 集数与自动识别结果，供手动集数绑定。"""
+    files = alist.walk(show["mount_path"], deadline=240)
+    videos = [(rel, size) for rel, size in files
+              if any(rel.lower().endswith(ext) for ext in naming.VIDEO_EXT)]
+    parsed = naming.parse_files(show["name"], videos) or []
+    seen, uniq = set(), []
+    for it in parsed:
+        u = make_url(show["mount_path"], it[3])
+        if u in seen:
+            continue
+        seen.add(u)
+        uniq.append(it)
+    parsed = uniq
+    guide = {}
+    tid = show.get("tmdb_id")
+    if tid and _guide_mode() != "off":
+        try:
+            guide = metadata.tv_guide(int(tid))
+        except Exception:
+            guide = {}
+    if guide:
+        parsed, _mk, _dated = naming.remap_with_guide(show["name"], parsed, guide)
+    auto = {}
+    for p in parsed:
+        auto[p[3]] = [int(p[0]), int(p[1])]
+    manual = {}
+    conn = get_db()
+    for r in conn.execute("SELECT rel, season, episode FROM episode_map WHERE show_id=?",
+                          (show["id"],)).fetchall():
+        manual[r[0]] = [int(r[1]), int(r[2])]
+    conn.close()
+    eps = []
+    if guide:
+        for sn in sorted(guide):
+            for ep, name, air in guide[sn]:
+                eps.append({"season": int(sn), "episode": int(ep),
+                            "name": name or "", "air": air or ""})
+    else:
+        for s_, e_ in sorted(auto.values()):
+            eps.append({"season": s_, "episode": e_, "name": "", "air": ""})
+    items = [{"rel": rel, "name": rel.rsplit("/", 1)[-1], "size": size,
+              "auto": auto.get(rel), "map": manual.get(rel)} for rel, size in videos]
+    return items, eps, manual
+
+
+@app.route("/api/shows/<int:sid>/bind/episodes", methods=["GET"])
+def api_bind_episodes_get(sid):
+    """手动绑定第二步：列出网盘文件与 TMDB 全部集数（含特别篇），供逐集绑定。"""
+    conn = get_db()
+    show = conn.execute("SELECT * FROM shows WHERE id=?", (sid,)).fetchone()
+    conn.close()
+    if not show:
+        return jsonify({"ok": False, "msg": "没有这部剧"}), 404
+    show = dict(show)
+    if not show.get("share_id"):
+        return jsonify({"ok": False, "msg": "先选择网盘资源"}), 400
+    try:
+        _ensure_storage(show)
+        items, eps, manual = _episode_plan(show)
+    except Exception as exc:
+        return jsonify({"ok": False, "msg": "扫描网盘失败：%s" % exc}), 502
+    return jsonify({"ok": True, "items": items, "episodes": eps, "count": len(manual)})
+
+
+@app.route("/api/shows/<int:sid>/bind/episodes", methods=["POST"])
+def api_bind_episodes_save(sid):
+    """保存逐集映射并触发同步。body: {mappings: [{rel, season, episode}, ...]}"""
+    data = request.get_json(silent=True) or {}
+    rows = data.get("mappings") or []
+    if not isinstance(rows, list):
+        return jsonify({"ok": False, "msg": "格式不对"}), 400
+    clean = []
+    for r in rows:
+        rel = str((r or {}).get("rel") or "")
+        try:
+            sn, ep = int(r.get("season")), int(r.get("episode"))
+        except (TypeError, ValueError):
+            continue
+        if not rel or sn < 0 or sn > 99 or ep < 1 or ep > 9999:
+            continue
+        clean.append((rel, sn, ep, now()))
+    conn = get_db()
+    conn.execute("DELETE FROM episode_map WHERE show_id=?", (sid,))
+    conn.executemany("INSERT OR REPLACE INTO episode_map (show_id, rel, season, episode, updated_at) "
+                     "VALUES (?,?,?,?,?)", [(sid, *c) for c in clean])
+    conn.execute("UPDATE shows SET needs_rebuild=1 WHERE id=?", (sid,))
+    conn.commit()
+    conn.close()
+    log(f"手动集数绑定：保存 {len(clean)} 条映射，开始重新同步", "OK", sid)
+    threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+    return jsonify({"ok": True, "msg": "已保存 %d 条映射，正在同步到 Emby" % len(clean)})
 
 
 @app.route("/api/tmdb/poster")

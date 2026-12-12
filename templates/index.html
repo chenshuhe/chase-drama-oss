@@ -332,7 +332,9 @@ input[type=checkbox]:checked::after{
 
 /* ---------- 手动绑定 ---------- */
 .tag-tmdb{color:#9fd0ff;background:rgba(90,160,255,.14)}
-.bind-modal{width:min(960px,calc(100vw - 32px));max-height:88vh;overflow:auto}
+.bind-modal{width:min(960px,calc(100vw - 32px));max-height:88vh;overflow:auto;position:relative}
+.mx{position:absolute;top:12px;right:12px;width:30px;height:30px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--muted);font-size:18px;line-height:1}
+.mx:hover{background:var(--paper-3);color:var(--ink)}
 .bind-modal h3 small{font-weight:400;color:var(--muted);font-size:12.5px}
 .bind-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .bind-col{display:flex;flex-direction:column;min-width:0}
@@ -342,13 +344,24 @@ input[type=checkbox]:checked::after{
 .bind-list{flex:1;min-height:260px;max-height:50vh;overflow:auto;border:1px solid var(--rule);border-radius:var(--r);padding:4px}
 .bitem{display:flex;gap:10px;padding:8px;border-radius:var(--r-sm);cursor:pointer;border:1px solid transparent}
 .bitem:hover{background:var(--paper-3)}
-.bitem.on{border-color:var(--accent);background:var(--accent-wash)}
+.bitem.on{border-color:var(--accent);background:var(--accent-wash);box-shadow:inset 3px 0 0 var(--accent)}
+.bind-note{font-size:12.5px;color:var(--muted);line-height:1.6;padding:8px 10px;border:1px solid var(--rule);border-radius:var(--r);background:var(--paper)}
+.bind-note b{color:var(--ink)}
+.bind-tabs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+.btab{padding:4px 10px;border-radius:999px;border:1px solid var(--rule);background:var(--paper);color:var(--muted);font-size:12px}
+.btab.on{border-color:var(--accent);background:var(--accent-wash);color:var(--ink)}
+.bind-cur{font-size:12px;color:var(--muted);padding:6px 10px;border-left:3px solid var(--accent);background:var(--paper);border-radius:0 var(--r-sm) var(--r-sm) 0;margin-bottom:8px}
+.bind-cur b{color:var(--ink)}
+.bmiss{color:#e8b44a;font-size:11.5px;margin-left:4px}
+.bseason{position:sticky;top:0;z-index:1;background:var(--paper-2);color:var(--muted);font-size:12px;font-weight:600;padding:6px 8px;border-bottom:1px solid var(--rule)}
 .bitem img{width:46px;height:69px;object-fit:cover;border-radius:4px;background:var(--paper-4);flex:none}
 .binfo{min-width:0;display:flex;flex-direction:column;gap:2px}
 .btitle{font-size:13.5px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bsub{font-size:12px;color:var(--muted)}
 .bdesc{font-size:12px;color:var(--faint);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .bind-empty{color:var(--faint);font-size:12.5px;padding:16px 6px;text-align:center}
+.bchip{display:inline-flex;align-items:center;gap:6px;padding:1px 6px;border-radius:999px;background:var(--accent-wash);color:#f0c0bb;font-size:11.5px;margin-left:4px}
+.bchip button{width:14px;height:14px;line-height:1;border-radius:50%;background:rgba(255,255,255,.08);color:var(--muted);font-size:11px}
 @media (max-width:760px){
   .bind-grid{grid-template-columns:1fr}
   .bind-list{max-height:38vh;min-height:180px}
@@ -602,6 +615,8 @@ input[type=checkbox]:checked::after{
 <div class="mask" id="bindMask" role="dialog" aria-modal="true" aria-labelledby="bindTitle">
   <div class="modal bind-modal">
     <h3 id="bindTitle">手动绑定 <small id="bindSub"></small></h3>
+    <button class="mx" type="button" aria-label="关闭" onclick="closeMask('bindMask')">×</button>
+    <div id="bindStep1">
     <div class="bind-grid">
       <div class="bind-col">
         <h4>TMDB 剧集</h4>
@@ -623,7 +638,31 @@ input[type=checkbox]:checked::after{
     <div class="modal-acts">
       <span id="bindPick" style="margin-right:auto;color:var(--muted);font-size:12px">左右各选一条</span>
       <button class="btn btn-quiet" type="button" onclick="closeMask('bindMask')">取消</button>
-      <button class="btn btn-main" type="button" id="bindGo" disabled onclick="doBind()">绑定并同步到 Emby</button>
+      <button class="btn btn-main" type="button" id="bindGo" disabled onclick="bindThenMap()">下一步：设置集数</button>
+    </div>
+    </div>
+    <div id="bindStep2" style="display:none">
+      <div class="bind-note" id="bindMapNote"></div>
+      <div class="bind-grid">
+        <div class="bind-col">
+          <h4>网盘文件 <span id="bindFileCount" class="bsub"></span></h4>
+          <div class="bind-list" id="bindFileList"></div>
+        </div>
+        <div class="bind-col">
+          <div class="bind-cur" id="bindCur">先从左边点一个网盘文件</div>
+          <div class="bind-search">
+            <input id="bindEpFilter" placeholder="过滤集数，如 先导 / S04E01" oninput="renderBindEps()" autocomplete="off">
+          </div>
+          <div class="bind-tabs" id="bindEpTabs"></div>
+          <div class="bind-list" id="bindEpList"></div>
+        </div>
+      </div>
+      <div class="modal-acts">
+        <span id="bindMapInfo" style="margin-right:auto;color:var(--muted);font-size:12px"></span>
+        <button class="btn btn-quiet" type="button" onclick="backBindStep1()">返回</button>
+        <button class="btn btn-quiet" type="button" id="bindAutoFinish" onclick="finishWithAuto()">用自动结果完成</button>
+        <button class="btn btn-main" type="button" id="bindMapSave" onclick="saveBindMap()">保存并同步到 Emby</button>
+      </div>
     </div>
   </div>
 </div>
@@ -1355,7 +1394,199 @@ async function doBind() {
   } catch (e) { toast(e.message, true); }
 }
 
-/* ---------- 启动 ---------- */
+/* ---------- 手动绑定：第二步（逐集绑定） ---------- */
+let bindFiles = [], bindEps = [], bindSelFile = -1, bindSeason = -1;
+
+function bindEpLabel(s, e) {
+  return 'S' + String(s).padStart(2, '0') + 'E' + String(e).padStart(2, '0');
+}
+
+function bindEpName(s, e) {
+  const hit = bindEps.find(x => x.season === s && x.episode === e);
+  return hit ? (hit.name || '') : '';
+}
+
+function bindEpCount(s) {
+  return bindEps.filter(x => x.season === s).length;
+}
+
+function bindUnmatched() {
+  return bindFiles.filter(f => !f.map).length;
+}
+
+async function bindThenMap() {
+  if (bindTmdbIdx < 0 || bindResIdx < 0) return toast('左边选 TMDB，右边选资源', true);
+  const t = bindTmdbArr[bindTmdbIdx], r = bindResArr[bindResIdx];
+  try {
+    await api('/api/shows/' + bindSid + '/bind', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({url: r.url, password: r.password || '', defer: true,
+        tmdb: {id: t.id, name: t.name || ''}})
+    });
+    $('bindSub').textContent += ' · ' + (t.name || '');
+    $('bindStep1').style.display = 'none';
+    $('bindStep2').style.display = '';
+    $('bindMapNote').textContent = '正在扫描网盘并读取 TMDB 集数…';
+    $('bindFileList').innerHTML = '<div class="bind-empty">正在扫描网盘…</div>';
+    $('bindEpTabs').innerHTML = '';
+    $('bindEpList').innerHTML = '';
+    loadBindMap();
+  } catch (e) { toast(e.message, true); }
+}
+
+function backBindStep1() {
+  $('bindStep2').style.display = 'none';
+  $('bindStep1').style.display = '';
+}
+
+async function loadBindMap() {
+  try {
+    const d = await api('/api/shows/' + bindSid + '/bind/episodes');
+    bindEps = d.episodes || [];
+    bindFiles = (d.items || []).map(it => ({...it, map: it.map || it.auto || null}));
+    bindSelFile = -1; bindSeason = -1;
+    $('bindEpFilter').value = '';
+    const autoN = bindFiles.filter(f => f.map).length, miss = bindFiles.length - autoN;
+    $('bindMapNote').innerHTML = '自动识别 <b>' + autoN + '</b> / ' + bindFiles.length + ' 个文件'
+      + (miss ? '，还有 <b>' + miss + '</b> 个没对上：点左边文件、再点右边集数指定' : '，全部已对上，可直接完成');
+    renderBindFiles();
+    renderBindTabs();
+    renderBindEps();
+  } catch (e) {
+    $('bindMapNote').textContent = '扫描失败：' + e.message;
+    $('bindFileList').innerHTML = '';
+    $('bindEpList').innerHTML = '';
+  }
+}
+
+function renderBindFiles() {
+  const box = $('bindFileList');
+  $('bindFileCount').textContent = bindFiles.length + ' 个';
+  const mapped = bindFiles.filter(f => f.map).length;
+  $('bindMapInfo').textContent = '已绑定 ' + mapped + ' / ' + bindFiles.length;
+  if (!bindFiles.length) { box.innerHTML = '<div class="bind-empty">网盘里没有视频文件</div>'; return; }
+  box.innerHTML = bindFiles.map((f, i) => {
+    let chip;
+    if (f.map) {
+      const s = f.map[0], e = f.map[1];
+      chip = '<span class="bchip" title="' + esc(bindEpName(s, e)) + '">' + bindEpLabel(s, e)
+        + ' <button type="button" onclick="clearBindPair(' + i + ', event)" aria-label="清除">×</button></span>';
+    } else {
+      chip = '<span class="bmiss">未识别</span>';
+    }
+    return '<div class="bitem' + (i === bindSelFile ? ' on' : '') + '" data-idx="' + i + '" onclick="selBindFile(' + i + ')">'
+      + '<div class="binfo"><span class="btitle">' + esc(f.name) + '</span>'
+      + '<span class="bsub">' + (f.size ? (f.size / 1073741824).toFixed(2) + ' GB' : '') + ' ' + chip + '</span></div></div>';
+  }).join('');
+  if (bindSelFile >= 0) {
+    const el = box.querySelector('[data-idx="' + bindSelFile + '"]');
+    if (el && el.scrollIntoView) el.scrollIntoView({block: 'nearest'});
+  }
+}
+
+function renderBindTabs() {
+  const seasons = [...new Set(bindEps.map(x => x.season))].sort((a, b) => a - b);
+  let html = '<button class="btab' + (bindSeason === -1 ? ' on' : '') + '" onclick="setBindSeason(-1)">全部</button>';
+  seasons.forEach(sn => {
+    html += '<button class="btab' + (bindSeason === sn ? ' on' : '') + '" onclick="setBindSeason(' + sn + ')">'
+      + (sn === 0 ? '特别篇' : '第 ' + sn + ' 季') + ' <span class="bsub">' + bindEpCount(sn) + '</span></button>';
+  });
+  $('bindEpTabs').innerHTML = html;
+}
+
+function setBindSeason(sn) { bindSeason = sn; renderBindTabs(); renderBindEps(); }
+
+function renderBindEps() {
+  const box = $('bindEpList');
+  const cur = (bindSelFile >= 0 && bindFiles[bindSelFile]) ? bindFiles[bindSelFile] : null;
+  $('bindCur').innerHTML = cur
+    ? '当前文件：<b>' + esc(cur.name) + '</b>' + (cur.map ? ' → ' + bindEpLabel(cur.map[0], cur.map[1]) : '（还没指定集数）')
+    : '先从左边点一个网盘文件';
+  if (!bindEps.length) { box.innerHTML = '<div class="bind-empty">没有拿到 TMDB 集数（先确认这部剧已绑定 TMDB）</div>'; return; }
+  const kw = ($('bindEpFilter').value || '').trim().toLowerCase();
+  let eps = bindEps;
+  if (bindSeason >= 0) eps = eps.filter(x => x.season === bindSeason);
+  if (kw) {
+    eps = eps.filter(x => bindEpLabel(x.season, x.episode).toLowerCase().includes(kw)
+      || (x.name || '').toLowerCase().includes(kw) || (x.air || '').includes(kw));
+  }
+  if (!eps.length) { box.innerHTML = '<div class="bind-empty">没有匹配的集数</div>'; return; }
+  const groups = {};
+  eps.forEach(x => { (groups[x.season] = groups[x.season] || []).push(x); });
+  box.innerHTML = Object.keys(groups).map(Number).sort((a, b) => a - b).map(sn => {
+    const rows = groups[sn].map(x => {
+      const on = cur && cur.map && cur.map[0] === x.season && cur.map[1] === x.episode;
+      return '<div class="bitem' + (on ? ' on' : '') + '" data-s="' + x.season + '" data-e="' + x.episode + '"'
+        + ' onclick="pickBindEp(' + x.season + ',' + x.episode + ')">'
+        + '<div class="binfo"><span class="btitle">' + bindEpLabel(x.season, x.episode)
+        + ' <span class="bsub">' + esc(x.name || '') + '</span></span>'
+        + (x.air ? '<span class="bsub">' + esc(x.air) + '</span>' : '') + '</div></div>';
+    }).join('');
+    return '<div class="bseason">' + (sn === 0 ? '特别篇' : '第 ' + sn + ' 季') + '</div>' + rows;
+  }).join('');
+  if (cur && cur.map) {
+    const el = box.querySelector('[data-s="' + cur.map[0] + '"][data-e="' + cur.map[1] + '"]');
+    if (el && el.scrollIntoView) el.scrollIntoView({block: 'center'});
+  }
+}
+
+function selBindFile(i) {
+  bindSelFile = i;
+  renderBindFiles();
+  renderBindEps();
+}
+
+function pickBindEp(s, e) {
+  if (bindSelFile < 0) return toast('先点左边一个文件，再点这里的集数', true);
+  bindFiles[bindSelFile].map = [s, e];
+  let next = -1;
+  for (let i = bindSelFile + 1; i < bindFiles.length; i++) { if (!bindFiles[i].map) { next = i; break; } }
+  if (next < 0) for (let i = 0; i < bindSelFile; i++) { if (!bindFiles[i].map) { next = i; break; } }
+  const done = bindSelFile;
+  bindSelFile = next;
+  renderBindFiles();
+  renderBindTabs();
+  renderBindEps();
+  if (next >= 0) toast('已把「' + bindFiles[done].name + '」绑定到 ' + bindEpLabel(s, e) + '，继续处理下一个未识别文件');
+  else toast('全部文件都已指定');
+}
+
+function clearBindPair(i, ev) {
+  if (ev) { ev.stopPropagation(); }
+  bindFiles[i].map = null;
+  bindSelFile = i;
+  renderBindFiles();
+  renderBindEps();
+}
+
+async function postBindMappings() {
+  const mappings = bindFiles.filter(f => f.map)
+    .map(f => ({rel: f.rel, season: f.map[0], episode: f.map[1]}));
+  if (!mappings.length) return toast('至少绑定一个文件', true);
+  try {
+    const d = await api('/api/shows/' + bindSid + '/bind/episodes', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({mappings})
+    });
+    toast(d.msg || '已保存，正在同步');
+    closeMask('bindMask');
+    loadShows();
+  } catch (e) { toast(e.message, true); }
+}
+
+function saveBindMap() {
+  const miss = bindUnmatched();
+  if (miss && !confirm('还有 ' + miss + ' 个文件没有指定集数，它们不会被写入。继续吗？')) return;
+  postBindMappings();
+}
+
+function finishWithAuto() {
+  const miss = bindUnmatched();
+  if (miss && !confirm('还有 ' + miss + ' 个文件未识别，确定只用自动识别结果完成吗？')) return;
+  postBindMappings();
+}
+
+/* ---------- 启动 ---------- *//* ---------- 启动 ---------- */
 if (window.matchMedia('(max-width:760px)').matches) {
   const d = $('addDetails');
   if (d) d.open = false;
