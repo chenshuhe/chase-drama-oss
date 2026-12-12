@@ -400,14 +400,59 @@ def _episode_kind(stem: str):
     return n, half, tw
 
 
+_HALF_STEM_RE = re.compile(r"([上下])(?=$|[：:·\s.．\-_]|纯享|完整|正片|加更|彩蛋)")
+
+
+def _stem_half(stem: str):
+    """特别篇/正片文件名里的「上/下」：先导片上、先导片下、第1期上纯享。"""
+    m = _HALF_STEM_RE.search(stem or "")
+    return m.group(1) if m else ""
+
+
+def _pair_score(stem: str, cand, delta: int) -> int:
+    """日期已确定，这里按类型/上下/版本做消歧加分。"""
+    cs, _ce, cname = cand
+    nm = cname or ""
+    n, half, tw = _episode_kind(stem)
+    fh = half or _stem_half(stem)
+    s = 0
+    if tw:
+        if tw in nm:
+            s += 3
+        if n and ("第%d期" % n) in nm:
+            s += 1
+        if cs == 0:
+            s += 1
+    else:
+        if n and ("第%d期" % n) in nm:
+            s += 1
+        if cs != 0:
+            s += 1
+    # 上/下：同一天两条先导片最容易被认成同一集，必须区分
+    ch = _stem_half(nm)
+    if fh:
+        if ch == fh:
+            s += 4
+        elif ch:
+            s -= 4
+    # 纯享/加更/彩蛋/花絮：同日期多版本按词区分
+    for kw in ("纯享", "加更", "彩蛋", "花絮", "未删减"):
+        has_f, has_c = (kw in stem), (kw in nm)
+        if has_f and has_c:
+            s += 2
+        elif has_f != has_c:
+            s -= 2
+    if delta == 0:
+        s += 1
+    return s
+
+
 def remap_with_guide(show_name, parsed, guide):
     """按 TMDB 指南把 [(season, ep, title, rel, size)] 的季/集重映射。
 
-    更稳的做法：**日期是主键**（跨源稳定、与目录命名无关），同一播出日往往
-    同时有「正片上/下」「纯享」「加更」「花絮特辑」等多条，再用文件名里的
-    typeword / 上下 做消歧。只有日期缺失时才退回到「第N期上/下」匹配。
-
-    返回 (new_parsed, matched, dated_files)。
+    日期是主键；同一天有多个候选时（先导片上下、纯享、加更等），
+    用「上/下、纯享/加更、第N期」消歧；仍同分则按文件顺序与候选顺序
+    一一对应（即网盘资源的更新/排列顺序）。
     """
     date_idx, qi_idx = {}, {}
     for sn, rows in (guide or {}).items():
@@ -417,80 +462,72 @@ def remap_with_guide(show_name, parsed, guide):
             m = _QI_RE.search(name or "")
             if m:
                 qi_idx.setdefault((int(m.group(1)), m.group(2) or ""), []).append((sn, ep, name))
-    out, matched, dated = [], 0, 0
-    for season, ep, title, rel, size in parsed:
-        d = _file_date(rel)
+    matched, dated = 0, 0
+    assigned = {}
+    by_date = {}
+    for i, item in enumerate(parsed):
+        d = _file_date(item[3])
         if d:
             dated += 1
+            by_date.setdefault(d, []).append(i)
+    # 同一播出日：先 0 天精确匹配，再 ±1 天（跨时区/错峰上传）
+    for d, idxs in by_date.items():
+        for delta in (0, -1, 1):
+            k = _shift_date(d, delta)
+            cands = date_idx.get(k) or []
+            if not cands:
+                continue
+            pairs = []
+            for i in idxs:
+                if i in assigned:
+                    continue
+                item = parsed[i]
+                stem = (item[2] or "") or item[3].rsplit("/", 1)[-1]
+                n, half, tw = _episode_kind(stem)
+                fh = half or _stem_half(stem)
+                floor = 3 if (tw or fh) else 1
+                for j, c in enumerate(cands):
+                    sc = _pair_score(stem, c, delta)
+                    if sc >= floor:
+                        pairs.append((sc, -i, -j, i, j))
+            # 全局贪心：高分先配，同一天的文件各取不同候选
+            pairs.sort(reverse=True)
+            used = set()
+            for _sc, _ni, _nj, i, j in pairs:
+                if i in assigned or j in used:
+                    continue
+                assigned[i] = (cands[j], delta)
+                used.add(j)
+    out = []
+    for i, item in enumerate(parsed):
+        season, ep, title, rel, size = item
+        if i in assigned:
+            cand, _delta = assigned[i]
+            out.append((cand[0], cand[1], title, rel, size))
+            matched += 1
+            continue
         sn = _file_season(rel.rsplit("/", 1)[0]) or _file_season(rel) or season or 1
         stem = (title or "") or (rel.rsplit("/", 1)[-1] if rel else "")
         n, half, tw = _episode_kind(stem)
-
-        def _score(cand, delta):
-            cs, ce, cname = cand
-            s = 0
-            nm = cname or ""
-            if tw:
-                # 特别篇：名字含 typeword 强命中，含「第N期」再加分，S0 优先
-                if tw in nm:
-                    s += 3
-                if n and f"第{n}期" in nm:
-                    s += 1
-                if cs == 0:
-                    s += 1
-            elif half:
-                # 正片：名字以「第N期上/下」开头强命中
-                head = f"第{n}期{half}"
-                if nm.startswith(head):
-                    s += 3
-                elif head in nm:
-                    s += 2
-                if cs != 0:
-                    s += 1
-            else:
-                if n and f"第{n}期" in nm:
-                    s += 1
-                if cs != 0:
-                    s += 1
-            if delta == 0:
-                s += 1
-            return s
-
         target = None
-        if d:
-            scored = []
-            for delta in (0, -1, 1):
-                k = _shift_date(d, delta)
-                if not k:
-                    continue
-                for c in date_idx.get(k) or []:
-                    scored.append((_score(c, delta), delta, c))
-            if scored:
-                scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                best_score = scored[0][0]
-                # 有 typeword / half 时要求足够强，避免纯日期把正片错配成特别篇
-                floor = 3 if (tw or half) else 1
-                if best_score >= floor:
-                    target = scored[0][2]
-        if target is None:
-            want = (n, half) if n else None
-            if want:
-                _cands = list(qi_idx.get(want) or [])
-                if not _cands and not half:
-                    for (qn, qh), c in qi_idx.items():
-                        if qn == n:
-                            _cands.extend(c)
-                if _cands:
-                    _same = [c for c in _cands if c[0] == sn]
-                    target = (_same or _cands)[0]
+        want = (n, half) if n else None
+        if want:
+            _cands = list(qi_idx.get(want) or [])
+            if not _cands and not half:
+                for (qn, qh), c in qi_idx.items():
+                    if qn == n:
+                        _cands.extend(c)
+            if _cands:
+                _same = [c for c in _cands if c[0] == sn]
+                target = (_same or _cands)[0]
         if target:
             out.append((target[0], target[1], title, rel, size))
             matched += 1
         else:
             out.append((sn, ep, title, rel, size))
-    # 重映射后可能撞集，保留画质/体积更好的一个
     best = {}
     for item in out:
         k = (item[0], item[1])
         best[k] = _better_item(best.get(k), item)
     return sorted(best.values(), key=lambda x: (x[0], x[1])), matched, dated
+
