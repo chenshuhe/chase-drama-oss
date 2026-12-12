@@ -359,6 +359,29 @@ def _clearer_version(new_rel, new_size, old_url, old_size):
     return bool(old_size) and new_size > old_size * 1.02
 
 
+_URL_OK_CACHE = {}
+
+
+def _url_alive(url, timeout=8):
+    """抽查旧 strm 里的链接是否还能出视频（alist 失败时会返回 200 + JSON 错误体）。"""
+    if not url:
+        return False
+    if url in _URL_OK_CACHE:
+        return _URL_OK_CACHE[url]
+    ok = False
+    try:
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-63",
+                                                   "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status in (200, 206):
+                body = resp.read(64)
+                ok = bool(body) and not body.lstrip().startswith(b"{")
+    except Exception:
+        ok = False
+    _URL_OK_CACHE[url] = ok
+    return ok
+
+
 def make_url(mount_path, rel):
     parts = [p for p in (mount_path + "/" + rel).split("/") if p]
     return STREAM_BASE + "/" + "/".join(urllib.parse.quote(p, safe="") for p in parts)
@@ -1380,6 +1403,7 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                 old_urls = {}
             _url_size = {make_url(show["mount_path"], _rel): _sz for _rel, _sz in videos}
             _replaced = []
+            _dead = []
             _target_map = {}
             for season, ep, title, rel, _size in parsed:
                 _target = existing.get((season, ep)) or naming.tv_relpath(show["name"], season, ep, title)
@@ -1392,10 +1416,18 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                         items.append((_target, _new_url, True))
                         _replaced.append((season, ep, title, _old_size, _size))
                         continue
+                    if not _url_alive(_old_url):
+                        # 旧链接已经打不开（分享内目录改名/失效），改用当前源
+                        _dead.append((season, ep, title))
+                        items.append((_target, _new_url, True))
+                        continue
                     items.append((_target, _old_url))  # 旧版更清晰，保持原样
                     continue
                 items.append((_target, _new_url))
             ep_count = len(parsed)
+            if _dead:
+                log(f"修复失效旧链接 {len(_dead)} 集：" + "；".join(
+                    f"S{s:02d}E{e:02d} {t[:16]}" for s, e, t in _dead[:6]), "INFO", show_id)
             if _replaced:
                 log(f"替换更清晰版本 {len(_replaced)} 集："
                     + "；".join(f"S{s:02d}E{e:02d} {t[:18]} "
