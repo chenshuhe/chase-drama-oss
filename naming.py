@@ -150,6 +150,23 @@ def _compact_date(text: str) -> str:
     return text
 
 
+_EP_STEM = re.compile(r"\s-\sS\d{2,3}E\d{1,4}\s-\s(.*)$", re.I)
+
+
+def episode_title(stem: str) -> str:
+    """从「剧名 - S04E19 - 20261212-第10期上 音乐…」取「第10期上：音乐…」。"""
+    t = (stem or "").strip()
+    m = _EP_STEM.search(t)
+    if m:
+        t = m.group(1)
+    elif " - " in t:
+        t = t.rsplit(" - ", 1)[-1]
+    t = _compact_date(t.strip())
+    t = re.sub(r"^\d{8}-", "", t)
+    t = re.sub(r"^(第\s*\d+\s*期\s*[上下])\s+", r"\1：", t)
+    return t.strip()
+
+
 def title_of(name: str) -> str:
     text = clean_text(strip_ext(name))
     stripped = _RES_TAG.sub("", text).strip(" -—·|")

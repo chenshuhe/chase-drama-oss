@@ -296,6 +296,9 @@ def apply_series_metadata(em, series_id, tv, poster=None, fanart=None):
     return ok
 
 
+_EP_PLACEHOLDER = re.compile(r"^第\s*\d+\s*集$")
+
+
 def apply_episode_metadata(em, series_id, tv_id, season, poster_fallback=None):
     """按季拉取 TMDB 分集，写入季内每一集的标题/简介/播出日期（可选上传剧照）。"""
     try:
@@ -319,7 +322,12 @@ def apply_episode_metadata(em, series_id, tv_id, season, poster_fallback=None):
             cur = {}
         cur["Id"] = ep["Id"]
         if src.get("name"):
-            cur["Name"] = src["name"]
+            _local = (cur.get("Name") or ep.get("Name") or "").strip()
+            # TMDB 这一集还没填真正标题（只有「第 19 集」占位）时，别把本地
+            # 已按文件名补好的名称盖回去。
+            if not (_EP_PLACEHOLDER.match(src["name"]) and _local
+                    and not _EP_PLACEHOLDER.match(_local)):
+                cur["Name"] = src["name"]
         if src.get("overview"):
             cur["Overview"] = src["overview"]
         if src.get("air_date"):

@@ -17,6 +17,11 @@ _EP_ANY = re.compile(r"[Ss](\d{1,2})[\s._-]*[Ee](\d{1,4})")
 _NORM = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff]+")
 _DATE_PREFIX = re.compile(r"^(?:\d{8}|\d{4}[\s._-]\d{1,2}[\s._-]\d{1,2})[\s._-]*")
 _QUALITY = re.compile(r"[\s._-]*(?:4K|1080P|2160P|60FPS|HDR|SDR)[\s._-]*$", re.I)
+_PH_NAME = re.compile(r"^第\s*\d+\s*集$")
+
+
+def _planame(name):
+    return bool(_PH_NAME.match((name or "").strip()))
 
 
 def _q(s):
@@ -32,19 +37,18 @@ def _apply_display_names(em, series_id, mapping=None):
         return 0
     n = 0
     for ep in em.episodes(series_id):
-        # 已被 TMDB 补过简介的分集保留 TMDB 标题，不要用文件名盖回去
-        if ep.get("Overview"):
+        # 已被 TMDB 补过简介、且名字不是占位「第 N 集」的分集保留 TMDB 标题
+        if ep.get("Overview") and not _planame(ep.get("Name")):
             continue
         path = ep.get("Path") or ""
         base = os.path.basename(path)
         stem = naming.strip_ext(base) if base else ""
-        if " - " in stem:
-            want = stem.rsplit(" - ", 1)[-1].strip()
-        else:
+        want = naming.episode_title(stem) if stem else None
+        if not want:
             want = mapping.get((int(ep.get("ParentIndexNumber") or 0),
                                 int(ep.get("IndexNumber") or 0))) if mapping else None
         if want:
-            want = naming.clean_text(_clean_src_title(want)) or want
+            want = naming.clean_text(want) or want
         if not want or want == ep.get("Name"):
             continue
         cur = em.get_json(f"/emby/Users/{em.uid}/Items/{ep['Id']}") or {}
@@ -201,7 +205,7 @@ def tidy_show(show, root, log=print):
             # TMDB 该季集数与本地数量一致时才采用 TMDB 标题（避免综艺期数错配）
             use_tmdb = len(tm) == len(by_season.get(sn) or [])
             src = tm.get(ep) if use_tmdb else None
-            if src and src.get("name"):
+            if src and src.get("name") and not _planame(src["name"]):
                 title = src["name"]
             else:
                 title = _clean_src_title(it["title"])
@@ -224,6 +228,9 @@ def tidy_show(show, root, log=print):
         for i, (src, tgt) in enumerate(moves):
             lines.append(f"if [ -e {_q(tgt)} ]; then echo SKIP{i}; "
                          f"elif mv -- {_q(src)} {_q(tgt)}; then echo OK{i}; else echo ERR{i}; fi")
+            # 同集的 .nfo（TMDB 未收录时按文件名补的名称）跟着一起改名
+            lines.append(f"if [ -e {_q(src + '.nfo')} ] && [ -e {_q(tgt)} ]; "
+                         f"then mv -- {_q(src + '.nfo')} {_q(tgt + '.nfo')}; fi")
         for chunk in _chunks(lines):
             rc, out, err = core.exec_script("\n".join(chunk), timeout=120)
             if rc != 0:

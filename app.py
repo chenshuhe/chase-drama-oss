@@ -282,12 +282,7 @@ _NFO_DATE_PREFIX = re.compile(r"^(\d{4})\s*[.\-—_ ]\s*(\d{1,2})\s*[.\-—_ ]\s
 def _episode_title_from_rel(rel):
     """从「剧名 - S04E19 - 20261212-第10期上 音乐…」里取可读集名。"""
     stem = rel.rsplit("/", 1)[-1].rsplit(".", 1)[0]
-    m = re.search(r"\s-\sS(\d{2,3})E(\d{1,4})\s-\s(.*)$", stem, re.I)
-    if not m:
-        return None
-    t = _NFO_DATE_PREFIX.sub("", m.group(3).strip())
-    t = re.sub(r"^(第\s*\d+\s*期\s*[上下])\s+", r"\1：", t)
-    return t.strip() or None
+    return naming.episode_title(stem) or None
 
 
 def _fix_placeholder_episode_names(show_id, emby_id, items):
@@ -683,7 +678,7 @@ def discover_sources(show_id):
     return {"ok": True, "attached": attached, "covered": sorted(covered), "missing": missing}
 
 
-def _supplementary_items(show, show_id, have):
+def _supplementary_items(show, show_id, have, old_urls=None, existing=None):
     """把 show_sources 里补充源合并进来，返回 (items, videos, new_count)。
 
     have: {(season,ep): (size, target_rel)} 已由主源覆盖的集。补充源单独用 TMDB 指南把
@@ -740,13 +735,17 @@ def _supplementary_items(show, show_id, have):
             for season, ep, title, rel, size in parsed:
                 k = (season, ep)
                 if k not in have:
-                    have[k] = (size, naming.tv_relpath(show["name"], season, ep, title))
+                    _target = (existing or {}).get(k) or naming.tv_relpath(show["name"], season, ep, title)
+                    have[k] = (size, _target)
                     out_items.append((have[k][1], make_url(r["mount_path"], rel)))
                     out_videos.append((rel, size))
                     added += 1
                 elif size and size > (have[k][0] or 0) * 1.1:
+                    _new_url = make_url(r["mount_path"], rel)
+                    if old_urls and old_urls.get(k) == _new_url:
+                        continue  # 磁盘上已经是这个更清晰的版本，不必再覆盖写一遍
                     have[k] = (size, have[k][1])
-                    out_items.append((have[k][1], make_url(r["mount_path"], rel), True))
+                    out_items.append((have[k][1], _new_url, True))
                     out_videos.append((rel, size))
         except Exception as exc:
             log(f"补充源 {r['share_id']} 不可用（{str(exc)[:100]}），本次跳过", "ERROR", show_id)
@@ -1407,12 +1406,13 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
         if kind == "tv":
             _have = {(s, e): (sz, _target_map.get((s, e)) or naming.tv_relpath(show["name"], s, e, t))
                      for s, e, t, _r, sz in parsed}
-            _sup = _supplementary_items(show, show_id, _have)
+            _sup = _supplementary_items(show, show_id, _have, old_urls, existing)
             if _sup:
                 items.extend(_sup[0])
                 videos.extend(_sup[1])
                 ep_count = len(parsed) + _sup[2]
-                log(f"多源合并：新增 {_sup[2]} 集，替换更清晰 {len(_sup[0]) - _sup[2]} 集（共 {ep_count} 集）",
+                _forced = sum(1 for _it in _sup[0] if len(_it) > 2 and _it[2])
+                log(f"多源合并：补充源覆盖 {_sup[2]} 集，替换更清晰 {_forced} 集（共 {ep_count} 集）",
                     "INFO", show_id)
         written = write_strm(items, show_id, overwrite=rebuild)
         # 追更模式：日常同步只做增量（新增/换更清晰版），不清理旧 strm，
