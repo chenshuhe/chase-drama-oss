@@ -133,6 +133,32 @@ def search_series(name, year=None, kind="tv"):
     return None
 
 
+def search_tv_list(name, kind="tv", limit=10):
+    """搜索候选列表（供手动绑定选择），返回精简字段。"""
+    for query in search_candidates(name):
+        try:
+            res = tmdb(f"/search/{kind}", query=query)
+        except Exception:
+            return []
+        items = res.get("results") or []
+        if not items:
+            continue
+        out = []
+        for it in items[:limit]:
+            out.append({
+                "id": it.get("id"),
+                "name": it.get("name") or it.get("title") or "",
+                "original": it.get("original_name") or it.get("original_title") or "",
+                "year": (it.get("first_air_date") or it.get("release_date") or "")[:4],
+                "overview": it.get("overview") or "",
+                "poster": it.get("poster_path") or "",
+                "score": round(float(it.get("vote_average") or 0), 1),
+            })
+        if out:
+            return out
+    return []
+
+
 def _search_one(query, year=None, kind="tv"):
     if not query:
         return None

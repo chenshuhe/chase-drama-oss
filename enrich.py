@@ -73,12 +73,21 @@ def adopt_sibling(meta, uid, sid, want):
     return False
 
 
-def enrich_one(meta, uid, s, with_episodes=False):
+def enrich_one(meta, uid, s, with_episodes=False, tmdb_id=None):
     """处理单个剧集，返回 (ok, n_eps, tmdb_id, want)。"""
     sid, name = s.get("Id"), s.get("Name") or ""
     want = clean_name(name)
     year = M.year_of(name) or s.get("ProductionYear")
-    hit = M.search_series(want, year)
+    hit = None
+    if tmdb_id:
+        try:
+            _tv = M.tv_full(int(tmdb_id))
+            if _tv and _tv.get("id"):
+                hit = {"id": _tv["id"]}
+        except Exception:
+            hit = None
+    if not hit:
+        hit = M.search_series(want, year)
     if not hit:
         # 没有 TMDB 匹配：至少去掉显示名里的排序前缀；再从同名条目借封面/简介
         if want and want != name:

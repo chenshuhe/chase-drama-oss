@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 CN_TZ = timezone(timedelta(hours=8))
 
-from flask import Flask, jsonify, request, render_template
+from flask import Flask, Response, jsonify, request, render_template
 
 import enrich
 import folders
@@ -164,6 +164,10 @@ def init_db():
         conn.execute("ALTER TABLE shows ADD COLUMN score INTEGER DEFAULT 0")
     if "needs_rebuild" not in cols:
         conn.execute("ALTER TABLE shows ADD COLUMN needs_rebuild INTEGER DEFAULT 0")
+    if "tmdb_id" not in cols:
+        conn.execute("ALTER TABLE shows ADD COLUMN tmdb_id INTEGER")
+    if "tmdb_name" not in cols:
+        conn.execute("ALTER TABLE shows ADD COLUMN tmdb_name TEXT")
     conn.commit()
     conn.close()
     folders.init_tables(DB_PATH)
@@ -1024,6 +1028,37 @@ def _archive_bg(show_id, name, spec_label, spec_score, kind="tv"):
         log(f"归档信息写入失败: {exc}", "WARN", show_id)
 
 
+def _ensure_emby_series(show, show_id=None, wait=40):
+    """strm 写完后，若 Emby 里还没有这部剧：触发库扫描并等它出现，实现绑定后自动入库。"""
+    name = show.get("name") or ""
+    target = f"{LIB_PATH.rstrip('/')}/{naming.sanitize(name)}"
+    try:
+        emby.ensure_library("追剧", "tvshows")
+    except Exception as exc:
+        log(f"Emby 媒体库检查失败: {exc}", "WARN", show_id)
+    try:
+        emby.api("/Library/Media/Updated", "POST",
+                 {"Updates": [{"Path": target, "UpdateType": "Created"}]})
+    except Exception:
+        pass
+    try:
+        emby.api("/Library/Refresh", "POST")
+        log("已触发 Emby 媒体库扫描，等待收录新剧…", "INFO", show_id)
+    except Exception as exc:
+        log(f"触发 Emby 扫描失败: {exc}", "WARN", show_id)
+    deadline = time.time() + max(5, int(wait))
+    while time.time() < deadline:
+        try:
+            s = emby.find_series(name)
+        except Exception:
+            s = None
+        if s:
+            log(f"Emby 已收录「{name}」（{s.get('Id')}）", "OK", show_id)
+            return s
+        time.sleep(3)
+    return None
+
+
 def _sync_show_inner(show_id, manual=False, _renewed=False):
     conn = get_db()
     show = conn.execute("SELECT * FROM shows WHERE id=?", (show_id,)).fetchone()
@@ -1110,7 +1145,8 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
             _gm = _guide_mode()
             if _gm in ("auto", "on") and kind == "tv":
                 try:
-                    _hit = metadata.search_series(show["name"], kind="tv")
+                    _tid = show.get("tmdb_id")
+                    _hit = {"id": int(_tid)} if _tid else metadata.search_series(show["name"], kind="tv")
                     _guide = metadata.tv_guide(_hit["id"]) if _hit else {}
                     if _guide:
                         _new, _mk, _dated = naming.remap_with_guide(show["name"], parsed, _guide)
@@ -1199,13 +1235,17 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
             series = emby.find_series(show["name"])
         except Exception as exc:
             log(f"Emby 查询失败: {exc}", "WARN", show_id)
+        if not series:
+            log("Emby 中还没有这部剧，触发媒体库扫描自动收录…", "INFO", show_id)
+            series = _ensure_emby_series(show, show_id)
         if series:
             emby_id = series["Id"]
             try:
                 emby.refresh_series(emby_id)
             except Exception as exc:
                 log(f"Emby 刷新失败: {exc}", "WARN", show_id)
-            threading.Thread(target=_enrich_after, args=(emby_id, show["name"]), daemon=True).start()
+            threading.Thread(target=_enrich_after,
+                         args=(emby_id, show["name"], show.get("tmdb_id")), daemon=True).start()
             threading.Thread(target=_labels_bg, args=(show_id, emby_id), daemon=True).start()
         spec_score, _spec_obj, spec_label = quality.best_of([rel for rel, _s in videos])
         _repl_txt = f"，替换更清晰版本 {len(_replaced)} 集" if _replaced else ""
@@ -1405,6 +1445,104 @@ def api_interval(sid):
 def api_sync_one(sid):
     threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
     return jsonify({"ok": True})
+
+
+@app.route("/api/shows/<int:sid>/bind/candidates")
+def api_bind_candidates(sid):
+    """手动绑定：返回可选的 TMDB 剧集列表或网盘资源列表（type=tmdb|resource）。"""
+    typ = (request.args.get("type") or "tmdb").lower()
+    conn = get_db()
+    show = conn.execute("SELECT * FROM shows WHERE id=?", (sid,)).fetchone()
+    conn.close()
+    if not show:
+        return jsonify({"ok": False, "msg": "没有这部剧"}), 404
+    show = dict(show)
+    kw = (request.args.get("kw") or "").strip() or (show.get("name") or "")
+    if typ == "tmdb":
+        kind = "movie" if (show.get("kind") or "tv") == "movie" else "tv"
+        try:
+            items = metadata.search_tv_list(kw, kind, 10)
+        except Exception as exc:
+            return jsonify({"ok": False, "msg": f"TMDB 搜索失败：{exc}"}), 502
+        return jsonify({"ok": True, "items": items})
+    types = request.args.get("types") or "quark,aliyun,115"
+    try:
+        data = pansou_search(kw, types)
+    except Exception as exc:
+        return jsonify({"ok": False, "msg": f"网盘搜索失败：{exc}"}), 502
+    items = []
+    for platform, arr in (data.get("results") or {}).items():
+        for it in arr or []:
+            p, share_id, pwd = parse_share_url(it.get("url") or "", it.get("password") or "")
+            if not share_id:
+                continue
+            items.append({"platform": p, "share_id": share_id, "password": pwd,
+                          "url": it.get("url") or "", "note": it.get("note") or "",
+                          "datetime": it.get("datetime") or "",
+                          "source": it.get("source") or ""})
+    items.sort(key=lambda x: x.get("datetime") or "", reverse=True)
+    return jsonify({"ok": True, "items": items[:50], "sources": data.get("sources") or []})
+
+
+@app.route("/api/shows/<int:sid>/bind", methods=["POST"])
+def api_bind(sid):
+    """手动绑定：保存 TMDB 剧集 + 选中的网盘资源，换源后重新同步并自动收录进 Emby。"""
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+    pwd = (data.get("password") or "").strip()
+    tmdb = data.get("tmdb") or {}
+    platform, share_id, pwd2 = parse_share_url(url, pwd)
+    if not share_id:
+        return jsonify({"ok": False, "msg": "无法识别这个网盘链接"}), 400
+    conn = get_db()
+    show = conn.execute("SELECT * FROM shows WHERE id=?", (sid,)).fetchone()
+    if not show:
+        conn.close()
+        return jsonify({"ok": False, "msg": "没有这部剧"}), 404
+    show = dict(show)
+    old_storage = show.get("storage_id")
+    old_mode = show.get("mode") or "share"
+    old_fid = show.get("dest_fid")
+    tid = int(tmdb.get("id") or 0) or None
+    conn.execute(
+        "UPDATE shows SET platform=?, share_id=?, share_pwd=?, enabled=1, "
+        "needs_rebuild=1, mode='share', storage_id=NULL, dest_fid=NULL, "
+        "tmdb_id=?, tmdb_name=? WHERE id=?",
+        (platform, share_id, pwd or pwd2, tid,
+         (tmdb.get("name") or "").strip() or None, sid))
+    conn.commit()
+    conn.close()
+    try:
+        if old_storage:
+            alist.delete_storage(old_storage)
+    except Exception as exc:
+        log(f"旧挂载删除失败（继续绑定）: {exc}", "WARN", sid)
+    if old_mode == "transfer" and old_fid:
+        try:
+            n = alist.remove_contents(old_fid)
+            log(f"手动绑定：已清理旧转存目录 {n} 项", "INFO", sid)
+        except Exception:
+            pass
+    log(f"手动绑定：{platform} {share_id}，TMDB「{tmdb.get('name') or (tid or '-')}」", "OK", sid)
+    threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+    return jsonify({"ok": True, "msg": "已绑定，正在生成 strm 并同步到 Emby"})
+
+
+@app.route("/api/tmdb/poster")
+def api_tmdb_poster():
+    """代理 TMDB 海报，前端无需暴露 API Key、也不依赖浏览器直连 TMDB。"""
+    p = (request.args.get("p") or "").strip()
+    if not p.startswith("/") or ".." in p:
+        return "", 404
+    try:
+        data = metadata.image_bytes(p, "w200")
+    except Exception:
+        return "", 502
+    if not data:
+        return "", 404
+    resp = Response(data, mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
 
 
 @app.route("/api/shows/<int:sid>/sources", methods=["GET"])
@@ -1769,7 +1907,7 @@ def api_status():
 
 
 
-def _enrich_after(emby_id, name):
+def _enrich_after(emby_id, name, tmdb_id=None):
     """新剧入库后补 TMDB 元数据（后台、best-effort）。"""
     try:
         token, uid = enrich.login()
@@ -1778,7 +1916,7 @@ def _enrich_after(emby_id, name):
         meta = enrich.M.EmbyMeta(token=token, uid=uid)
         s = meta.get_json(f"/emby/Users/{uid}/Items/{emby_id}", timeout=60) or {}
         s.setdefault("Name", name)
-        enrich.enrich_one(meta, uid, s, with_episodes=True)
+        enrich.enrich_one(meta, uid, s, with_episodes=True, tmdb_id=tmdb_id)
         log(f"元数据已补全: {name}", "INFO")
     except Exception as exc:
         log(f"补元数据失败 {name}: {exc}", "WARN")
