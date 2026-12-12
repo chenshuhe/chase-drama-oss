@@ -1,4 +1,5 @@
 """追剧助手：把网盘分享挂到 Alist，生成 strm 交给 Emby，并支持 PanSou 网盘搜索。"""
+import base64
 import json
 import os
 import re
@@ -271,6 +272,76 @@ def cleanup_stale(show_name, keep_rels, show_id=None):
     exec_script("\n".join(f"rm -f {q(p)}" for p in stale), timeout=180)
     log(f"清理残留 strm {len(stale)} 个", "INFO", show_id)
     return len(stale)
+
+
+
+
+_NFO_DATE_PREFIX = re.compile(r"^(\d{4})\s*[.\-—_ ]\s*(\d{1,2})\s*[.\-—_ ]\s*(\d{1,2})\s*[.\-—_ ]*")
+
+
+def _episode_title_from_rel(rel):
+    """从「剧名 - S04E19 - 20261212-第10期上 音乐…」里取可读集名。"""
+    stem = rel.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+    m = re.search(r"\s-\sS(\d{2,3})E(\d{1,4})\s-\s(.*)$", stem, re.I)
+    if not m:
+        return None
+    t = _NFO_DATE_PREFIX.sub("", m.group(3).strip())
+    t = re.sub(r"^(第\s*\d+\s*期\s*[上下])\s+", r"\1：", t)
+    return t.strip() or None
+
+
+def _fix_placeholder_episode_names(show_id, emby_id, items):
+    """TMDB 还没收录的集（Emby 显示「第 19 集」）用文件里的真实名称补 .nfo 并刷新。
+
+    只处理名称为空或「第 N 集」的条目，已正常同步的名称不动。
+    """
+    try:
+        users = emby.api("/Users") or []
+        uid = users[0]["Id"] if isinstance(users, list) and users else ""
+        data = emby.api(f"/Items?UserId={uid}&ParentId={emby_id}&Recursive=true"
+                        "&IncludeItemTypes=Episode&Limit=2000")
+        eps = {(i.get("ParentIndexNumber"), i.get("IndexNumber")): i
+               for i in (data or {}).get("Items") or []}
+    except Exception as exc:
+        log(f"读取 Emby 集列表失败: {exc}", "WARN", show_id)
+        return 0
+    fixed = 0
+    for it in items:
+        rel = it[0]
+        m = re.search(r"S(\d{2,3})E(\d{1,4})", rel, re.I)
+        if not m:
+            continue
+        season, ep = int(m.group(1)), int(m.group(2))
+        row = eps.get((season, ep))
+        if not row:
+            continue
+        cur = (row.get("Name") or "").strip()
+        if cur and not re.fullmatch(r"第\s*\d+\s*集", cur):
+            continue
+        title = _episode_title_from_rel(rel)
+        if not title:
+            continue
+        nfo_path = LIB_ROOT + "/" + rel[: -len(".strm")] + ".nfo"
+        nfo = ('<?xml version="1.0" encoding="utf-8" standalone="yes"?>\n'
+               "<episodedetails>\n  <title>%s</title>\n  <season>%d</season>\n"
+               "  <episode>%d</episode>\n</episodedetails>\n"
+               % (title.replace("&", "&amp;").replace("<", "&lt;"), season, ep))
+        b = base64.b64encode(nfo.encode("utf-8")).decode()
+        code, out, err = exec_script(
+            "mkdir -p %s && printf '%%s' %s | base64 -d > %s"
+            % (q(os.path.dirname(nfo_path)), q(b), q(nfo_path)), timeout=60)
+        if code != 0:
+            log(f"写集 nfo 失败 {rel}: {(err or '')[:120]}", "WARN", show_id)
+            continue
+        try:
+            emby.api(f"/Items/{row['Id']}/Refresh?MetadataRefreshMode=FullRefresh",
+                     method="POST")
+            fixed += 1
+        except Exception as exc:
+            log(f"刷新集信息失败 {rel}: {exc}", "WARN", show_id)
+    if fixed:
+        log(f"已按文件名补全 {fixed} 个 TMDB 未收录的集名称", "INFO", show_id)
+    return fixed
 
 
 def _clearer_version(new_rel, new_size, old_url, old_size):
@@ -1367,6 +1438,10 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                 emby.refresh_series(emby_id)
             except Exception as exc:
                 log(f"Emby 刷新失败: {exc}", "WARN", show_id)
+            try:
+                _fix_placeholder_episode_names(show_id, emby_id, items)
+            except Exception as exc:
+                log(f"集名称补全失败: {exc}", "WARN", show_id)
             threading.Thread(target=_enrich_after,
                          args=(emby_id, show["name"], show.get("tmdb_id")), daemon=True).start()
             threading.Thread(target=_labels_bg, args=(show_id, emby_id), daemon=True).start()

@@ -139,9 +139,21 @@ def parse_season(name: str, parent: str = "") -> int:
     return 1
 
 
+_DATE_PREFIX = re.compile(r"^(\d{4})\s*[.\-—_ ]\s*(\d{1,2})\s*[.\-—_ ]\s*(\d{1,2})\s*[.\-—_ ]+")
+
+
+def _compact_date(text: str) -> str:
+    """把开头「2026.12.12 / 2026-12-12 / 2026 12 12」统一成「20261212-」。"""
+    m = _DATE_PREFIX.match(text)
+    if m and 1 <= int(m.group(2)) <= 12 and 1 <= int(m.group(3)) <= 31:
+        return "%s%02d%02d-%s" % (m.group(1), int(m.group(2)), int(m.group(3)), text[m.end():])
+    return text
+
+
 def title_of(name: str) -> str:
     text = clean_text(strip_ext(name))
     stripped = _RES_TAG.sub("", text).strip(" -—·|")
+    stripped = _compact_date(stripped)
     return stripped or text or "未命名"
 
 
@@ -488,7 +500,11 @@ def remap_with_guide(show_name, parsed, guide):
                 floor = 3 if (tw or fh) else 1
                 for j, c in enumerate(cands):
                     sc = _pair_score(stem, c, delta)
-                    if sc >= floor:
+                    # 候选本身不带「上/下」时（如 TMDB 只写「第19集」），
+                    # 文件里的 上/下 不构成硬性门槛，避免漏配
+                    ch = _stem_half(c[2] or "")
+                    _floor = 3 if (tw or (fh and ch)) else 1
+                    if sc >= _floor:
                         pairs.append((sc, -i, -j, i, j))
             # 全局贪心：高分先配，同一天的文件各取不同候选
             pairs.sort(reverse=True)
