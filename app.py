@@ -495,6 +495,66 @@ def attach_source(show_id, platform, share_id, pwd, note=""):
             "share_id": share_id, "share_pwd": pwd or "", "mount_path": mp, "note": note}
 
 
+def _auto_replace_source(show, show_id, dead_row, tried):
+    """补充源失效时，从网盘搜索结果里换一个可用的夸克分享接上。
+
+    tried：本次同步已经试过的 share_id，避免反复试同一个。
+    """
+    name = show.get("name") or ""
+    existing = {r["share_id"] for r in _show_sources(show_id)} | tried | {show.get("share_id")}
+    try:
+        data = pansou_search((show.get("search_kw") or "").strip() or name)
+    except Exception as exc:
+        log(f"自动换源：搜索失败 {str(exc)[:80]}", "WARN", show_id)
+        return None
+    cands = []
+    for it in ((data.get("results") or {}).get("quark") or []):
+        _p, sid, pwd = parse_share_url(it.get("url") or "", it.get("password") or "")
+        if not sid or sid in existing:
+            continue
+        cands.append((sid, pwd, (it.get("note") or "").strip()[:24]))
+    for sid, pwd, note in cands[:6]:
+        tried.add(sid)
+        src = None
+        try:
+            _st, _ti, out = quark.share_walk(sid)
+            if not any(d["path"].lower().endswith(e) for d in out for e in naming.VIDEO_EXT):
+                continue
+            src = attach_source(show_id, "quark", sid, pwd,
+                                "自动换源" + (f"（{note}）" if note else ""))
+            _ensure_source_storage(src)
+        except Exception as exc:
+            log(f"自动换源候选 {sid} 不可用: {str(exc)[:80]}", "WARN", show_id)
+            try:
+                mp = (src or {}).get("mount_path") or f"/追剧/{naming.sanitize(name)}/S_{sid[:6]}"
+                st = alist.find_storage(mp)
+                if st:
+                    alist.delete_storage(st["id"])
+            except Exception:
+                pass
+            conn = get_db()
+            conn.execute("DELETE FROM show_sources WHERE show_id=? AND share_id=?", (show_id, sid))
+            conn.commit()
+            conn.close()
+            continue
+        # 新源接上了，回收失效的旧源
+        try:
+            old_st = alist.find_storage(dead_row.get("mount_path") or "")
+            if old_st:
+                alist.delete_storage(old_st["id"])
+        except Exception:
+            pass
+        conn = get_db()
+        conn.execute("DELETE FROM show_sources WHERE id=?", (dead_row["id"],))
+        conn.commit()
+        conn.close()
+        log(f"补充源 {dead_row['share_id']} 失效，已自动更换为 {sid}"
+            + (f"（{note}）" if note else ""), "OK", show_id)
+        return src
+    log(f"自动换源：没有找到可用的替代分享（本次已试 {len(tried)} 个）", "WARN", show_id)
+    return None
+
+
 def _season_coverage(name, share_id):
     """用 TMDB 指南评估一个分享覆盖哪些季。返回 (dist, total)。"""
     import collections as _c
@@ -582,14 +642,27 @@ def _supplementary_items(show, show_id, have):
             raise RuntimeError("挂载未返回任何视频文件")
         return vids
 
-    for r in rows:
+    tried = set()
+    i = 0
+    while i < len(rows):
+        r = rows[i]
+        i += 1
         try:
             try:
                 vids = _source_videos(r)
             except Exception as exc:
                 log(f"补充源 {r['share_id']} 读取失败: {exc}；自动重建挂载后重试", "WARN", show_id)
-                _ensure_source_storage(r, force=True)
-                vids = _source_videos(r)
+                try:
+                    _ensure_source_storage(r, force=True)
+                    vids = _source_videos(r)
+                except Exception as exc2:
+                    log(f"补充源 {r['share_id']} 仍不可用（{str(exc2)[:80]}），自动更换下一级源", "WARN", show_id)
+                    newr = _auto_replace_source(show, show_id, r, tried)
+                    if newr:
+                        rows.append(newr)
+                    else:
+                        log(f"补充源 {r['share_id']} 已跳过（没有可用的替代源）", "ERROR", show_id)
+                    continue
             parsed = naming.parse_files(show["name"], vids)
             if guide:
                 parsed, _mk, _dt = naming.remap_with_guide(show["name"], parsed, guide)
