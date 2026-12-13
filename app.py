@@ -257,7 +257,11 @@ def q(text):
 
 
 def cleanup_stale(show_name, keep_rels, show_id=None):
-    """删除该剧目录下不在本次清单里的旧 .strm（改名/重编号后的残留）。"""
+    """把不在本次清单里的旧 .strm 移入 .trash（可恢复），且清理量异常时放弃删除。
+
+    源被换成覆盖更少的分享（例如主源从整季换成只剩 1-3 季）时，直接删会丢内容，
+    这里先做「删除量太大」保护，再挪到隐藏的 .trash 目录而不是 rm。
+    """
     show_dir = f"{LIB_ROOT}/{naming.sanitize(show_name)}"
     code, out, err = exec_script(f"find {q(show_dir)} -name '*.strm' -print", timeout=120)
     if code not in (0, 1):
@@ -269,9 +273,84 @@ def cleanup_stale(show_name, keep_rels, show_id=None):
     stale = [p.strip() for p in out.splitlines() if p.strip() and p.strip() not in keep]
     if not stale:
         return 0
-    exec_script("\n".join(f"rm -f {q(p)}" for p in stale), timeout=180)
-    log(f"清理残留 strm {len(stale)} 个", "INFO", show_id)
-    return len(stale)
+    if len(stale) >= 10 and len(stale) >= 0.15 * max(len(keep), 1):
+        log(f"清理保护：本次要删 {len(stale)} 个（保留 {len(keep)} 个），疑似源覆盖不全，"
+            f"已跳过删除（如需强删可手动清理）", "WARN", show_id)
+        return 0
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    trash = f"{show_dir}/.trash/{stamp}"
+    cmds = [f"mkdir -p {q(trash)}"]
+    moved = 0
+    for p in stale:
+        name = p[len(show_dir) + 1:].replace("/", "_")
+        cmds.append(f"mv -f {q(p)} {q(trash + '/' + name)}")
+        moved += 1
+    exec_script("\n".join(cmds), timeout=180)
+    log(f"清理残留 strm {moved} 个（已移入 .trash/{stamp}，可恢复）", "INFO", show_id)
+    return moved
+
+
+def _probe_dead_sources(show, show_id):
+    """同步前逐个探测补充源分享；失效的立即尝试自动换源。"""
+    for row in _show_sources(show_id):
+        if (row.get("platform") or "quark") != "quark":
+            continue
+        try:
+            ok, _t, _c, reason = quark.probe_share(row["share_id"], row.get("share_pwd") or "")
+        except Exception:
+            continue
+        if ok:
+            continue
+        # 分享页探测可能因限流/网络抖动误判，再用真实遍历确认一次
+        try:
+            _st, _tt, _rows = quark.share_walk(row["share_id"])
+            if _st == 0 and _rows:
+                continue
+        except Exception:
+            pass
+        log(f"补充源 {row['share_id']} 已失效（{reason or '打不开'}），尝试自动换源", "WARN", show_id)
+        try:
+            _auto_replace_source(show, show_id, row, {row["share_id"]})
+        except Exception as exc:
+            log(f"自动换源失败: {str(exc)[:80]}", "WARN", show_id)
+
+
+def _heal_missing_seasons(show, show_id, missing, guide, tried):
+    """源覆盖缺季时，从网盘搜索结果里补一个含该季年份文件的源。"""
+    name = show.get("name") or ""
+    years = set()
+    for (s, e) in guide:
+        if s in missing:
+            d = guide[(s, e)][2] or ""
+            if len(d) >= 4:
+                years.add(d[:4])
+    if not years:
+        return None
+    try:
+        data = pansou_search((show.get("search_kw") or "").strip() or name)
+    except Exception as exc:
+        log(f"缺季换源：搜索失败 {str(exc)[:60]}", "WARN", show_id)
+        return None
+    for it in ((data.get("results") or {}).get("quark") or [])[:12]:
+        _p, sid, pwd = parse_share_url(it.get("url") or "", "")
+        if not sid or sid in tried:
+            continue
+        try:
+            _st, _t, rows = quark.share_walk(sid)
+        except Exception:
+            continue
+        hit = sum(1 for x in rows if x.get("size") and any(y in x["path"] for y in years))
+        if hit < 2:
+            continue
+        try:
+            src = attach_source(show_id, "quark", sid, pwd, f"缺季换源（{name}）")
+            _ensure_source_storage(src)
+            log(f"缺季换源：接入 {sid}（命中 {hit} 个 {'/'.join(sorted(years))} 年文件）",
+                "INFO", show_id)
+            return src
+        except Exception as exc:
+            log(f"缺季换源接入失败 {sid}: {str(exc)[:60]}", "WARN", show_id)
+    return None
 
 
 
@@ -1264,6 +1343,10 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
             resolve_auto(show, show_id)
             show = dict(show)
         show["storage_id"] = _ensure_storage(show)
+        try:
+            _probe_dead_sources(show, show_id)
+        except Exception as exc:
+            log(f"源健康检查失败: {str(exc)[:80]}", "WARN", show_id)
         # 转存模式：同步前先增量转存分享里新上传的剧集（否则分享更新后永远停在旧集数）
         if ((show.get("mode") or "").lower() == "transfer" and show.get("platform") == "quark"
                 and show.get("share_id") and show.get("dest_fid")):
@@ -1304,6 +1387,8 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
         kind = show.get("kind") or "tv"
         items = []
         _replaced = []
+        _guide = {}
+        _skip_cleanup = False
         if kind == "movie" or len(videos) == 1:
             videos.sort(key=lambda x: x[1], reverse=True)
             year = None
@@ -1438,6 +1523,7 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
         if kind == "tv":
             _have = {(s, e): (sz, _target_map.get((s, e)) or naming.tv_relpath(show["name"], s, e, t))
                      for s, e, t, _r, sz in parsed}
+            _base_items = list(items)
             _sup = _supplementary_items(show, show_id, _have, old_urls, existing)
             if _sup:
                 items.extend(_sup[0])
@@ -1446,11 +1532,40 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                 _forced = sum(1 for _it in _sup[0] if len(_it) > 2 and _it[2])
                 log(f"多源合并：补充源覆盖 {_sup[2]} 集，替换更清晰 {_forced} 集（共 {ep_count} 集）",
                     "INFO", show_id)
+            # 缺季保护：磁盘上整季存在、但当前各源都覆盖不到时，尝试自动补源；
+            # 补不到就保留旧文件（本轮跳过 cleanup），避免主源换小导致内容被清空。
+            _items_seasons = {}
+            for _it in items:
+                _mm = re.search(r"S(\d{2,3})E\d{1,4}", _it[0])
+                if _mm:
+                    _sn = int(_mm.group(1))
+                    _items_seasons[_sn] = _items_seasons.get(_sn, 0) + 1
+            _disk_seasons = {}
+            for _k in existing:
+                _disk_seasons[_k[0]] = _disk_seasons.get(_k[0], 0) + 1
+            _missing = sorted(s for s, n in _disk_seasons.items()
+                              if n >= 3 and _items_seasons.get(s, 0) == 0)
+            if _missing:
+                _skip_cleanup = True
+                log(f"检测到缺季 {_missing}（磁盘有、当前源都没有），尝试自动补源", "WARN", show_id)
+                _healed = _heal_missing_seasons(show, show_id, set(_missing), _guide,
+                                                {s.get("share_id") for s in _show_sources(show_id)}
+                                                | {show.get("share_id")})
+                if _healed:
+                    _sup = _supplementary_items(show, show_id, _have, old_urls, existing)
+                    items = list(_base_items) + (_sup[0] if _sup else [])
+                    videos = videos + (_sup[1] if _sup else [])
+                    ep_count = len(parsed) + (_sup[2] if _sup else 0)
+                    log(f"缺季补源后共 {ep_count} 集", "INFO", show_id)
+                else:
+                    log("缺季补源未命中：保留现有文件，本轮不清理", "WARN", show_id)
         written = write_strm(items, show_id, overwrite=rebuild)
         # 追更模式：日常同步只做增量（新增/换更清晰版），不清理旧 strm，
         # 避免补充源偶尔列目录不全时把已写入的集误删再重建。仅在重建时清理。
-        if rebuild:
+        if rebuild and not _skip_cleanup:
             cleanup_stale(show["name"], [it[0] for it in items], show_id)
+        elif rebuild:
+            log("重建时检测到缺季，跳过残留清理（文件已保留）", "WARN", show_id)
         try:
             alist.refresh_deep(show["mount_path"])
         except Exception as exc:
