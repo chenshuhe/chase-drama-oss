@@ -280,6 +280,11 @@ input[type=checkbox]:checked::after{
 .group-head h3{font-size:15px;font-weight:650}
 .group-head p{margin-top:5px;font-size:12.5px;color:var(--faint);max-width:62ch}
 .group-head .btn{margin-left:auto;flex:none}
+.health-card{padding:18px 20px;border:1px solid var(--rule);border-radius:12px;margin:14px 0 8px}
+.health-issues{margin-top:2px}
+.health-issues ul{margin:0;padding-left:18px;font-size:13px;line-height:1.9;color:var(--faint)}
+.health-issues li{word-break:break-all}
+.health-issues .ok{font-size:13px;color:var(--faint)}
 .sfield{
   display:grid;grid-template-columns:190px minmax(0,560px);gap:var(--sp-4);
   padding:13px 0;border-top:1px solid var(--rule);margin-top:var(--sp-3);
@@ -561,6 +566,16 @@ input[type=checkbox]:checked::after{
         <button class="btn btn-main btn-sm" type="button" onclick="saveSettings()">保存并生效</button>
       </div>
     </div>
+    <section class="health-card" id="healthCard">
+      <div class="group-head">
+        <div>
+          <h3>系统体检</h3>
+          <p id="healthMeta">加载中…</p>
+        </div>
+        <div class="tools"><button class="btn btn-quiet btn-sm" type="button" onclick="runHealth()">立即体检</button></div>
+      </div>
+      <div id="healthIssues" class="health-issues"></div>
+    </section>
     <div id="settingsGroups"></div>
   </section>
 </main>
@@ -777,7 +792,7 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   $('tab-' + t.dataset.tab).style.display = '';
   if (t.dataset.tab === 'logs') loadLogs();
   if (t.dataset.tab === 'folders') loadFolders();
-  if (t.dataset.tab === 'settings') loadSettings();
+  if (t.dataset.tab === 'settings') { loadSettings(); loadHealth(); }
 });
 
 /* ---------- 状态 ---------- */
@@ -1586,12 +1601,52 @@ function finishWithAuto() {
   postBindMappings();
 }
 
-/* ---------- 启动 ---------- *//* ---------- 启动 ---------- */
+/* ---------- 体检 ---------- */
+let _healthPoll = null;
+
+async function loadHealth(){
+  try{
+    const d = await api('/api/health/last');
+    renderHealth(d.report);
+  }catch(e){ $('healthMeta').textContent = '体检结果加载失败: ' + e.message; }
+}
+
+function renderHealth(r){
+  const meta = $('healthMeta'), box = $('healthIssues');
+  if (!meta || !box) return;
+  if (!r) { meta.textContent = '还没有体检记录，点「立即体检」跑一次'; box.innerHTML = ''; return; }
+  const t = (r.ts || '').replace('T', ' ').slice(0, 16);
+  meta.innerHTML = `最近体检 <b>${esc(t)}</b> · 检查 <b>${r.shows}</b> 部 · 异常 <b>${r.issues}</b> 部 · 触发修复 <b>${r.fixed}</b> 部`;
+  if (!r.issues) { box.innerHTML = '<div class="ok">全部正常</div>'; return; }
+  box.innerHTML = '<ul>' + (r.detail || '').split('；').filter(Boolean)
+    .map(x => `<li>${esc(x)}</li>`).join('') + '</ul>';
+}
+
+async function runHealth(){
+  try{
+    await api('/api/health/check', {method:'POST'});
+    toast('体检已开始，检查 + 自动修复可能需要几分钟…');
+    clearInterval(_healthPoll);
+    let last = null;
+    _healthPoll = setInterval(async () => {
+      try{
+        const d = await api('/api/health/last');
+        if (d.report && d.report.ts !== last) { last = d.report.ts; renderHealth(d.report); }
+        if ($('healthMeta') && $('healthMeta').textContent !== '加载中…' && last) {
+          clearInterval(_healthPoll); toast('体检完成');
+        }
+      }catch(e){}
+    }, 4000);
+  }catch(e){ toast('触发体检失败: ' + e.message, true); }
+}
+
+/* ---------- 启动 ---------- */
 if (window.matchMedia('(max-width:760px)').matches) {
   const d = $('addDetails');
   if (d) d.open = false;
 }
 loadShows();
+loadHealth();
 /* 每秒只更新数字，不重绘列表 */
 setInterval(() => {
   const list = window.__shows || [];
