@@ -129,6 +129,8 @@ GROUPS = [
             {"key": "WASH_TARGET_SCORE", "label": "自动选优清晰度阈值", "type": "int",
              "default": "1200", "min": 0, "max": 100000,
              "hint": "自动订阅换源时，低于该评分的候选不会被选中。"},
+            {"key": "NOTIFY_URL", "label": "体检通知地址", "type": "text", "default": "",
+             "hint": "留空则不推送。可填企业微信机器人 Webhook、Server酱地址，或任意接收 JSON {\"text\": ...} 的地址。"},
         ],
     },
 ]

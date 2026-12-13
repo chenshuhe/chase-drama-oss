@@ -95,6 +95,11 @@ def get_db():
 def init_db():
     conn = get_db()
     conn.executescript("""
+    CREATE TABLE IF NOT EXISTS health_reports (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts TEXT, shows INTEGER DEFAULT 0, issues INTEGER DEFAULT 0,
+        fixed INTEGER DEFAULT 0, detail TEXT DEFAULT ''
+    );
     CREATE TABLE IF NOT EXISTS shows (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
@@ -2595,6 +2600,120 @@ def health():
     return jsonify({"status": "ok", "time": now(), "running": _state["running"]})
 
 
+def _notify(text):
+    """体检通知：企业微信机器人 / Server酱 / 通用 JSON。"""
+    url = (settings.resolved("advanced", "notify_url") or "").strip()
+    if not url:
+        return
+    try:
+        if "sctapi.ftqq.com" in url or "serverchan" in url:
+            payload = {"title": "追剧助手体检", "desp": text}
+        elif "qyapi.weixin.qq.com" in url:
+            payload = {"msgtype": "text", "text": {"content": "追剧助手体检\n" + text}}
+        else:
+            payload = {"text": "追剧助手体检\n" + text}
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception as exc:
+        log(f"体检通知发送失败: {str(exc)[:120]}", "WARN")
+
+
+def _sample_strm_urls(show_dir, limit=8):
+    """从剧目录里抽几条 strm，取第一条链接做存活检查。"""
+    code, out, _err = exec_script(f'find {q(show_dir)} -name "*.strm" | head -300', timeout=60)
+    paths = [p.strip() for p in out.splitlines() if p.strip()]
+    if not paths:
+        return []
+    n = len(paths)
+    idx = sorted(set([0, n // 3, n // 2, 2 * n // 3, n - 1,
+                      max(0, n // 5), max(0, 4 * n // 5)]))[:limit]
+    return [paths[i] for i in idx if 0 <= i < n]
+
+
+def _health_check():
+    """每日体检：抽样检查 strm 链接与补充源，异常剧自动同步修复。"""
+    conn = get_db()
+    shows = [dict(r) for r in conn.execute(
+        "SELECT * FROM shows WHERE enabled=1 AND kind='tv' ORDER BY id").fetchall()]
+    conn.close()
+    bad, fixed = [], 0
+    for sh in shows:
+        sid = sh["id"]
+        issues = []
+        for row in _show_sources(sid):
+            if (row.get("platform") or "quark") != "quark":
+                continue
+            try:
+                ok, _t, _c, reason = quark.probe_share(row["share_id"], row.get("share_pwd") or "")
+                if not ok:
+                    issues.append(f"补充源 {row['share_id']} 失效（{reason or '打不开'}）")
+            except Exception:
+                pass
+        dead, dead_names = 0, []
+        try:
+            for p in _sample_strm_urls(f"{LIB_ROOT}/{naming.sanitize(sh['name'])}"):
+                _c, u, _e = exec_script(f"cat {q(p)}", timeout=30)
+                u = (u or "").strip().splitlines()
+                if u and not _url_alive(u[0], timeout=8):
+                    dead += 1
+                    if len(dead_names) < 2:
+                        dead_names.append(p.rsplit("/", 1)[-1].rsplit(".", 1)[0])
+            if dead:
+                issues.append(f"抽样 {dead} 个链接失效（如 {'、'.join(dead_names)}）")
+        except Exception as exc:
+            issues.append(f"链接检查失败: {str(exc)[:80]}")
+        if issues:
+            item = {"id": sid, "name": sh["name"], "issues": list(issues)}
+            bad.append(item)
+            try:
+                sync_show(sid, manual=False)
+                fixed += 1
+            except Exception as exc:
+                log(f"体检后自动修复失败[{sh['name']}]: {str(exc)[:120]}", "WARN", sid)
+            # 修复后复检：确认死链是不是真的消失了
+            try:
+                still = 0
+                for p in _sample_strm_urls(f"{LIB_ROOT}/{naming.sanitize(sh['name'])}"):
+                    _c, u, _e = exec_script(f"cat {q(p)}", timeout=30)
+                    u = (u or "").strip().splitlines()
+                    if u and not _url_alive(u[0], timeout=8):
+                        still += 1
+                if still:
+                    item["still_dead"] = still
+                    item["issues"].append(f"修复后仍失效 {still} 个")
+            except Exception:
+                pass
+    remain = sum(1 for b in bad if b.get("still_dead"))
+    detail = "；".join(f"{b['name']}: {'，'.join(b['issues'])}" for b in bad) or "全部正常"
+    summary = (f"体检完成：{len(shows)} 部剧，异常 {len(bad)} 部，已触发修复 {fixed} 部"
+               + (f"，修复后仍异常 {remain} 部" if remain else ""))
+    log(summary + ("｜" + detail if bad else ""), "WARN" if bad else "OK")
+    try:
+        conn = get_db()
+        conn.execute("INSERT INTO health_reports(ts, shows, issues, fixed, detail) VALUES(?,?,?,?,?)",
+                     (now(), len(shows), len(bad), fixed, detail))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+    if bad:
+        _notify(summary + "\n" + detail)
+
+
+def _health_loop():
+    while True:
+        try:
+            t = time.localtime()
+            target = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 4, 10, 0, 0, 0, -1))
+            if target <= time.time():
+                target += 86400
+            time.sleep(max(120, target - time.time()))
+            _health_check()
+        except Exception as exc:
+            log(f"体检失败: {str(exc)[:120]}", "WARN")
+
+
 def alist_patch_loop():
     """每 5 分钟确保 g-box 的 njs 补丁还在（tvbox 会定期重新生成 emby.js）。"""
     import alist_patch
@@ -2633,6 +2752,7 @@ def bootstrap():
     except Exception as exc:
         log(f"Emby 库检查失败: {exc}", "WARN")
     threading.Thread(target=scheduler_loop, daemon=True).start()
+    threading.Thread(target=_health_loop, daemon=True).start()
     try:
         import alist_patch  # noqa: F401  可选模块（仅 g-box 播放补丁）
         threading.Thread(target=alist_patch_loop, daemon=True).start()
@@ -2642,6 +2762,28 @@ def bootstrap():
     threading.Thread(target=folders.scheduler_loop, args=(DB_PATH,), daemon=True).start()
     threading.Thread(target=enrich.enrich_missing_loop, args=(app,), daemon=True).start()
     log(f"追剧助手启动，库路径 {LIB_PATH}")
+
+
+@app.post("/api/health/check")
+def api_health_check():
+    if not _state.get("health_running"):
+        _state["health_running"] = True
+
+        def _run():
+            try:
+                _health_check()
+            finally:
+                _state["health_running"] = False
+        threading.Thread(target=_run, daemon=True).start()
+    return jsonify({"ok": True, "running": True})
+
+
+@app.get("/api/health/last")
+def api_health_last():
+    conn = get_db()
+    row = conn.execute("SELECT * FROM health_reports ORDER BY id DESC LIMIT 1").fetchone()
+    conn.close()
+    return jsonify({"ok": True, "report": dict(row) if row else None})
 
 
 if __name__ == "__main__":
