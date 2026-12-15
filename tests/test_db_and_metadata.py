@@ -41,7 +41,10 @@ class DbTest(unittest.TestCase):
                   "task_jobs", "schema_migrations", "settings"):
             self.assertIn(t, tables)
         versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
-        self.assertEqual(versions, [1, 2])
+        self.assertEqual(versions, [1, 2, 3])
+        tcols = {r[1] for r in conn.execute("PRAGMA table_info(task_jobs)")}
+        for col in ("cancel_requested", "progress", "parent_id"):
+            self.assertIn(col, tcols)
         idx = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         self.assertIn("idx_task_jobs_dedup", idx)
         self.assertIn("idx_shows_enabled", idx)

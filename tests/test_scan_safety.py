@@ -173,6 +173,11 @@ class FolderRunTest(unittest.TestCase):
         self.assertIn("不完整", log["details"])
 
     def test_complete_scan_updates_snapshot(self):
+        conn = folders._db(self.db)
+        conn.execute("INSERT OR REPLACE INTO folder_snapshots(folder_id,value) VALUES(?,?)",
+                     (self.fid, json.dumps(["old/gone.mp4", "S|剧|1|1"])))
+        conn.commit()
+        conn.close()
         scan = core.ScanResult(files=[("剧/01.mp4", 10)], complete=True, scanned_dirs=1,
                                scanned_files=1, elapsed_seconds=0.1)
         folders.Alist = lambda: mock.Mock(walk=mock.Mock(return_value=scan))
@@ -184,6 +189,8 @@ class FolderRunTest(unittest.TestCase):
         self.assertEqual(r["status"], "completed")
         snap, log = self._snapshot()
         self.assertIn("S|剧|1|1", snap)
+        # 完整扫描里已不存在的旧条目应从快照移除，后续若重新出现会再次写入
+        self.assertNotIn("old/gone.mp4", snap)
         self.assertEqual(log["status"], "completed")
 
     def test_failed_write_not_in_snapshot(self):

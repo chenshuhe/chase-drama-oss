@@ -146,8 +146,14 @@ docker compose up -d --build
 - **去重**：同一 `show_id`（`show:<id>`）、同一影视目录（`folder:<id>`）在 queued/running 期间只保留一个任务。
 - **路径互斥**：任务按目标媒体目录 / Alist 挂载目录加锁，规范化后判断「相同路径或父子路径」互斥；
   无冲突的不同任务可并发执行。
-- **持久化与恢复**：任务状态写入 `task_jobs` 表（`queued / running / succeeded / failed / interrupted`），
+- **任务生命周期**：`POST /api/jobs/<id>/cancel` 取消任务（queued 立即变为 `cancelled`；running 置取消标记，
+  在扫描/写入前等安全检查点退出）；`POST /api/jobs/<id>/retry` 以新任务记录重试并关联 `parent_id`，不覆盖原记录；
+  任务带 `progress` JSON（阶段/当前/总数）与 `message` 步骤进度；任务中心提供优雅停机（停止接收新任务并等待运行中任务到检查点）。
+- **统一入口**：追剧同步、影视目录同步、批量同步、整理/归档、编辑应用、Emby 后续处理、体检、**批量元数据补全 `/api/enrich`**
+  均通过任务中心提交。正式启动后若任务中心不可用，任务接口返回 503 且 `/health` 标为 `degraded`，不再静默降级为无队列线程。
+- **持久化与恢复**：任务状态写入 `task_jobs` 表（`queued / running / succeeded / failed / interrupted / cancelled`），
   启动时把上次残留的 `running` 自动标记为 `interrupted`，队列中未执行的 `queued` 会继续被调度。
+  `interrupted` 不会自动重跑（避免重复外部副作用），请在确认结果后使用「重试」或重新同步。
 - **可观测**：`/api/status` 附带任务计数与最近任务；`/api/jobs`、`/api/jobs/<id>` 可查询任务列表与详情。
 - **扫描完整性**：`Alist.walk` 返回结构化 `ScanResult`（是否完整、是否截断、失败目录数、目录/文件数、耗时）。
   只有 `complete=True` 的完整扫描才允许替换全量快照；文件上限截断（`ALIST_SCAN_MAX_FILES`）、
@@ -155,8 +161,11 @@ docker compose up -d --build
 - **原子写入**：strm/nfo 统一先写 `.chase_tmp` 临时文件再 `mv` 原子替换；仍保持 NFO 先于 STRM、
   写入路径 `realpath` 前缀校验与 `shlex.quote` 转义；写入失败或未确认的条目不会进入快照。
 - **数据库**：SQLite 保持单文件，启用 WAL + `busy_timeout`，启动时自动备份到 `DB_PATH` 同级的
-  `backups/` 目录（保留最近 5 份）；`init_db()` 使用版本化幂等迁移（`schema_migrations`）。
-- **外部请求**：TMDB 查询增加 TTL 缓存 + single-flight（同一 key 并发只请求一次）与并发上限 4；`_scan_urls`
+  `backups/` 目录（保留最近 `BACKUP_KEEP` 份，默认 5）；后台按 `BACKUP_INTERVAL_HOURS`（默认 24）定时补充备份；
+  `GET /api/backups` 列出备份、`POST /api/backups/verify` 校验备份可打开且包含关键表；离线恢复用
+  `python db_backup.py --restore backups/chase-xxx.db --yes`（先停服务；自动校验备份、保留 `pre-restore-*.db` 现场副本并做完整性检查）。
+- **外部请求**：TMDB 查询增加 TTL 缓存 + single-flight（同一 key 并发只请求一次）与并发上限 4；
+  JSON 响应上限 8 MB、图片上限 12 MB，代理地址只允许 http/https 且不能内嵌凭据，错误日志会去掉 query 避免泄露 API Key；`_scan_urls`
   结果做短 TTL 缓存并在写入后失效。
 
 ## 安全说明
@@ -164,6 +173,11 @@ docker compose up -d --build
 本项目是**自托管内网工具**，不是面向公网的多租户服务。部署时请注意：
 
 - **默认无鉴权**：`AUTH_ENABLED` 默认 `0`，所有页面与 API 免登录。需要登录请按上文开启开关。
+  **不要直接暴露公网**；公网/非可信网络部署必须开启认证，并通过反向代理 HTTPS + 防火墙限制来源。
+- **鉴权强化**：登录失败限流（同一 IP 默认 5 次失败锁 5 分钟，返回 429 + `Retry-After`，可用 `AUTH_MAX_FAILS` /
+  `AUTH_LOCK_SECONDS` 调整）；状态变更请求按完整 origin（scheme + hostname + port）校验 Origin/Referer，
+  可用 `AUTH_TRUSTED_ORIGINS` 配置额外可信来源；`AUTH_COOKIE_SECURE=1` 可给会话 Cookie 加 `Secure`（HTTPS 部署建议开启）；
+  仅当显式开启 `AUTH_TRUST_PROXY=1` 时才信任 `X-Forwarded-Proto` / `X-Forwarded-For`。
 - **docker.sock 是最高风险项**：`WRITE_MODE=docker` 需要把 `/var/run/docker.sock` 挂进容器，
   这等价于把宿主机 root 权限交给容器内进程。只在完全可信的环境使用；
   `DOCKER_SOCK` 仅允许 `/var/run/` 或 `/run/` 下的路径，`EMBY_CONTAINER` 只接受
@@ -234,7 +248,8 @@ docker compose up -d --build
 
 ```
 app.py            Flask 入口 / 页面路由 / 追剧同步引擎
-task_manager.py   统一任务中心（有界并发 / 去重 / 路径互斥 / 状态持久化 / 启动恢复）
+task_manager.py   统一任务中心（有界并发 / 去重 / 路径互斥 / 持久化 / 取消重试 / 优雅停机）
+db_backup.py      数据库备份 / 校验 / 离线恢复（也可 python db_backup.py --help）
 settings.py       运行时配置中心（网页设置 / 热更新 / 连通性测试 / 密码哈希）
 auth.py           可选登录鉴权（默认关闭，开关在设置页）
 core.py           Alist / Emby / Docker / PanSou 基础设施与 URL 校验
@@ -255,6 +270,8 @@ tests/            naming_fixtures.py / naming_baseline.json / naming_diff_report
                   / test_task_manager.py（并发 / 去重 / 路径锁 / 恢复）
                   / test_scan_safety.py（扫描完整性 / 快照保护 / 原子写入）
                   / test_db_and_metadata.py（迁移 / 备份 / single-flight）
+                  / test_auth_hardening.py（登录限流 / Origin / 可信来源 / Secure Cookie）
+                  / test_backup_and_limits.py（备份校验恢复 / TMDB 响应上限）
 ```
 
 ## 常见问题
@@ -302,7 +319,8 @@ python -c "import app; c=app.app.test_client(); print(c.get('/api/status').statu
 
 更完整的检查（三套主题渲染、鉴权开关、CSRF/SSRF 拒绝、路径穿越拒绝、nfo/strm 更新策略、
 TMDB 短路与缓存等）可用 Flask `test_client` + `unittest.mock` 逐项断言；本项目修复版本已按该方式
-完成 64 项端到端验证与 25 项同步链路专项验证。
+完成 64 项端到端验证与 25 项同步链路专项验证；新增 `tests/` 下任务中心、扫描安全、数据库备份恢复、
+认证强化、TMDB 响应上限等 mock 测试（不依赖真实 Alist/Emby/TMDB）。
 
 ## License
 

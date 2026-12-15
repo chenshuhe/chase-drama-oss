@@ -17,32 +17,60 @@ TMDB_PROXY = os.environ.get("TMDB_PROXY", "")
 LANG = "zh-CN"
 
 _opener = None
+# 响应体上限：JSON 8 MB、图片 12 MB，避免异常/恶意响应占满内存
+MAX_JSON_BYTES = 8 * 1024 * 1024
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
 
 
 def _op():
     global _opener
     if _opener is None:
-        if TMDB_PROXY:
-            handler = urllib.request.ProxyHandler({"http": TMDB_PROXY, "https": TMDB_PROXY})
+        proxy = (TMDB_PROXY or "").strip()
+        if proxy:
+            p = urllib.parse.urlsplit(proxy)
+            if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
+                raise ValueError("TMDB 代理地址不合法（仅支持 http/https，且不能内嵌凭据）")
+            handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy})
             _opener = urllib.request.build_opener(handler)
         else:
             _opener = urllib.request.build_opener()
     return _opener
 
 
+def _safe_url(url):
+    """日志用：去掉 query（可能含 api_key）。"""
+    try:
+        p = urllib.parse.urlsplit(url)
+        return "%s://%s%s" % (p.scheme, p.netloc, p.path)
+    except Exception:
+        return "(url)"
+
+
+def _log_http_error(name, url, tries, exc):
+    try:
+        print("[metadata] %s 请求失败 url=%s tries=%d err=%s"
+              % (name, _safe_url(url), tries, str(exc)[:160]), flush=True)
+    except Exception:
+        pass
+
+
 def _get(url, timeout=25, tries=3):
-    """带重试的 JSON GET：TMDB 走代理偶发 SSL EOF / 连接被重置。"""
+    """带重试与响应体上限的 JSON GET：TMDB 走代理偶发 SSL EOF / 连接被重置。"""
     last = None
     for i in range(tries):
         req = urllib.request.Request(url, headers={"User-Agent": "chase-drama/1.0"})
         try:
             with _tmdb_sem:
                 with _op().open(req, timeout=timeout) as r:
-                    return json.load(r)
+                    raw = r.read(MAX_JSON_BYTES + 1)
+            if len(raw) > MAX_JSON_BYTES:
+                raise ValueError("TMDB 响应超过 %d 字节上限" % MAX_JSON_BYTES)
+            return json.loads(raw.decode("utf-8", "replace"))
         except Exception as exc:
             last = exc
             if i + 1 < tries:
                 time.sleep(1.5 * (i + 1))
+    _log_http_error("TMDB", url, tries, last)
     raise last
 
 
@@ -63,12 +91,17 @@ def image_bytes(path, size="w780", tries=3):
     for i in range(tries):
         req = urllib.request.Request(url, headers={"User-Agent": "chase-drama/1.0"})
         try:
-            with _op().open(req, timeout=40) as r:
-                return r.read(8 * 1024 * 1024)
+            with _tmdb_sem:
+                with _op().open(req, timeout=40) as r:
+                    data = r.read(MAX_IMAGE_BYTES + 1)
+            if len(data) > MAX_IMAGE_BYTES:
+                raise ValueError("TMDB 图片超过 %d 字节上限" % MAX_IMAGE_BYTES)
+            return data
         except Exception as exc:
             last = exc
             if i + 1 < tries:
                 time.sleep(1.5 * (i + 1))
+    _log_http_error("TMDB-Image", url, tries, last)
     raise last
 
 

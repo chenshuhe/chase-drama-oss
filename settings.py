@@ -180,6 +180,12 @@ GROUPS = [
             {"key": "ALIST_SCAN_TIMEOUT", "label": "单次扫描超时（秒）", "type": "int",
              "default": "420", "min": 30, "max": 7200,
              "hint": "扫描超时按任务失败处理，不会清空已有快照。"},
+            {"key": "BACKUP_INTERVAL_HOURS", "label": "自动备份间隔（小时）", "type": "int",
+             "default": "24", "min": 1, "max": 720,
+             "hint": "启动时总会先备份一次；之后按此间隔在后台补充备份。备份保存在数据库同级的 backups/ 目录。"},
+            {"key": "BACKUP_KEEP", "label": "保留备份份数", "type": "int",
+             "default": "5", "min": 1, "max": 50,
+             "hint": "超出份数的旧备份会自动清理；恢复前的现场副本不计入此上限。"},
         ],
     },
     {
@@ -203,6 +209,16 @@ GROUPS = [
             {"key": "AUTH_USER", "label": "登录用户名", "type": "text", "default": "admin"},
             {"key": "AUTH_PASS", "label": "登录密码", "type": "text", "secret": True, "default": "",
              "hint": "至少 8 位。密码以 PBKDF2 哈希保存，不会回显；留空表示不修改。"},
+            {"key": "AUTH_COOKIE_SECURE", "label": "Cookie 仅 HTTPS 传输", "type": "bool",
+             "default": "0",
+             "hint": "通过 HTTPS 反向代理访问时建议开启（SESSION_COOKIE_SECURE）。纯 HTTP 内网开启会导致无法保持登录。"},
+            {"key": "AUTH_TRUSTED_ORIGINS", "label": "额外可信来源（跨域）", "type": "text",
+             "default": "",
+             "hint": "逗号分隔的完整 origin，例如 https://drama.example.com,http://192.168.1.10:5152；"
+                     "留空表示只允许同源请求。用于反向代理改写 Host 的场景。"},
+            {"key": "AUTH_TRUST_PROXY", "label": "信任反向代理头", "type": "bool", "default": "0",
+             "hint": "仅当服务部署在可信反向代理（Nginx/Caddy/Traefik）之后才开启；"
+                     "开启后会用 X-Forwarded-Proto / X-Forwarded-For 判断协议与客户端 IP。"},
         ],
     },
 ]
@@ -414,6 +430,20 @@ def _validate_one(key, raw):
             return None, "容器名只能包含字母、数字、点、下划线和连字符"
     if key == "AUTH_PASS" and val and len(val) < 8:
         return None, "登录密码至少 8 位"
+    if key == "AUTH_TRUSTED_ORIGINS" and val:
+        import urllib.parse
+        out = []
+        for part in val.split(","):
+            o = part.strip().rstrip("/")
+            if not o:
+                continue
+            p = urllib.parse.urlsplit(o)
+            if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password \
+                    or p.path not in ("", "/") or p.query or p.fragment:
+                return None, "可信来源需要是 http(s)://host[:port] 形式的完整 origin"
+            if o not in out:
+                out.append(o)
+        val = ",".join(out)
     return val, None
 
 

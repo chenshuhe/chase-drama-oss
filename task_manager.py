@@ -20,7 +20,7 @@ import traceback
 from datetime import datetime, timedelta, timezone
 
 CN_TZ = timezone(timedelta(hours=8))
-STATUSES = ("queued", "running", "succeeded", "failed", "interrupted")
+STATUSES = ("queued", "running", "succeeded", "failed", "interrupted", "cancelled")
 DEFAULT_MAX_WORKERS = 2
 MAX_WORKERS_LIMIT = 3
 
@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS task_jobs (
     message TEXT DEFAULT '',
     result TEXT DEFAULT '',
     error TEXT DEFAULT '',
+    cancel_requested INTEGER DEFAULT 0,
+    progress TEXT DEFAULT '',
+    parent_id INTEGER DEFAULT 0,
     created_at TEXT DEFAULT '',
     started_at TEXT DEFAULT '',
     finished_at TEXT DEFAULT ''
@@ -49,6 +52,10 @@ _tm_lock = threading.Lock()
 
 def _now():
     return datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+class TaskCancelled(Exception):
+    """任务在安全检查点收到取消请求。"""
 
 
 def clamp_workers(n):
@@ -121,6 +128,12 @@ class TaskManager:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(SCHEMA)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(task_jobs)")}
+            for col, ddl in (("cancel_requested", "INTEGER DEFAULT 0"),
+                             ("progress", "TEXT DEFAULT ''"),
+                             ("parent_id", "INTEGER DEFAULT 0")):
+                if col not in cols:
+                    conn.execute("ALTER TABLE task_jobs ADD COLUMN %s %s" % (col, ddl))
             conn.commit()
         finally:
             conn.close()
@@ -184,18 +197,35 @@ class TaskManager:
                 self._cv.notify_all()
         return self
 
-    def stop(self):
+    def stop(self, timeout=10.0):
+        """优雅停机：停止接收新任务，等待已开始任务到安全检查点/完成，再唤醒并退出线程。"""
         with self._cv:
             self._stopped = True
             self._cv.notify_all()
         with self._wcv:
             self._wcv.notify_all()
+        deadline = time.time() + max(0.0, float(timeout))
+        while time.time() < deadline:
+            with self._cv:
+                if self._busy <= 0:
+                    break
+                self._cv.wait(timeout=0.1)
+        me = threading.current_thread()
+        for t in list(self._threads):
+            if t is me:
+                continue
+            try:
+                t.join(timeout=1.0)
+            except Exception:
+                pass
         try:
             if self._keeper is not None:
                 self._keeper.close()
                 self._keeper = None
         except Exception:
             pass
+        with self._cv:
+            self._started = False
 
     def recover_interrupted(self):
         """启动恢复：上次进程退出时仍处于 running 的任务标记为 interrupted。"""
@@ -237,7 +267,11 @@ class TaskManager:
         """提交任务。返回 {"id": int, "dedup": bool, "status": str}。
 
         同一 dedup_key 在 queued/running 时不会重复创建，直接返回已有任务。
+        任务中心已停止时返回 rejected，调用方不应再降级成绕过队列的线程。
         """
+        if self._stopped or not self._started:
+            return {"id": None, "dedup": False, "status": "stopped", "rejected": True,
+                    "msg": "任务中心未运行或正在停止"}
         payload = payload or {}
         paths = [norm_path(p) for p in (paths or []) if norm_path(p)]
         dedup_key = str(dedup_key or "")
@@ -293,7 +327,117 @@ class TaskManager:
                 job["result"] = json.loads(job.get("result") or "null")
             except Exception:
                 pass
+            try:
+                job["progress"] = json.loads(job.get("progress") or "{}")
+            except Exception:
+                job["progress"] = {}
         return job
+
+    def cancel(self, jid):
+        """请求取消任务：queued 立即取消；running 仅置取消标记，由任务在安全检查点退出。"""
+        job = self._load(jid)
+        if not job:
+            return {"ok": False, "msg": "任务不存在"}
+        st = job["status"]
+        if st == "queued":
+            def _do():
+                conn = self._conn()
+                try:
+                    conn.execute(
+                        "UPDATE task_jobs SET status='cancelled', finished_at=?, "
+                        "error=CASE WHEN error<>'' THEN error ELSE '用户取消' END WHERE id=?",
+                        (_now(), jid))
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._retry(_do)
+            return {"ok": True, "id": jid, "status": "cancelled"}
+        if st == "running":
+            def _do():
+                conn = self._conn()
+                try:
+                    conn.execute("UPDATE task_jobs SET cancel_requested=1 WHERE id=?", (jid,))
+                    conn.commit()
+                finally:
+                    conn.close()
+            self._retry(_do)
+            return {"ok": True, "id": jid, "status": "cancelling",
+                    "msg": "已请求取消，任务会在下一个安全检查点停止"}
+        return {"ok": False, "msg": "任务已结束（%s），无法取消" % st}
+
+    def is_cancelled(self, jid):
+        if not jid:
+            return False
+        try:
+            job = self._load(jid)
+            return bool(job and job.get("cancel_requested"))
+        except Exception:
+            return False
+
+    def check_cancel(self, jid):
+        if self.is_cancelled(jid):
+            raise TaskCancelled("用户取消")
+
+    def retry(self, jid):
+        """手动重试：创建一条新任务并关联 parent_id，不覆盖原记录。"""
+        job = self._load(jid)
+        if not job:
+            return {"ok": False, "msg": "任务不存在"}
+        if job["status"] in ("queued", "running"):
+            return {"ok": False, "msg": "任务尚未结束，不能重试"}
+        try:
+            payload = json.loads(job.get("payload") or "{}")
+            paths = json.loads(job.get("paths") or "[]")
+        except Exception:
+            payload, paths = {}, []
+        got = self.submit(job["kind"], payload=payload, dedup_key=job.get("dedup_key") or "",
+                          paths=paths, message="重试 #%d" % jid)
+        if got.get("rejected"):
+            return {"ok": False, "msg": got.get("msg") or "任务中心不可用"}
+        if not got.get("dedup"):
+            def _do():
+                conn = self._conn()
+                try:
+                    conn.execute("UPDATE task_jobs SET parent_id=? WHERE id=?",
+                                 (jid, got["id"]))
+                    conn.commit()
+                finally:
+                    conn.close()
+            try:
+                self._retry(_do)
+            except Exception:
+                pass
+        return {"ok": True, "id": got["id"], "dedup": bool(got.get("dedup")),
+                "parent_id": jid, "status": got.get("status")}
+
+    def set_progress(self, jid, message=None, current=None, total=None, stage=None):
+        """更新步骤级进度（message + progress JSON）。失败静默，不影响业务。"""
+        if not jid:
+            return
+        prog = {}
+        if current is not None:
+            prog["current"] = current
+        if total is not None:
+            prog["total"] = total
+        if stage:
+            prog["stage"] = str(stage)[:60]
+        def _do():
+            conn = self._conn()
+            try:
+                if message is not None:
+                    conn.execute("UPDATE task_jobs SET message=?, progress=? WHERE id=?",
+                                 (str(message)[:300],
+                                  json.dumps(prog, ensure_ascii=False), jid))
+                elif prog:
+                    conn.execute("UPDATE task_jobs SET progress=? WHERE id=?",
+                                 (json.dumps(prog, ensure_ascii=False), jid))
+                conn.commit()
+            finally:
+                conn.close()
+        try:
+            self._retry(_do)
+        except Exception:
+            pass
 
     def list(self, limit=50, status=None):
         limit = max(1, min(500, int(limit or 50)))
@@ -437,6 +581,8 @@ class TaskManager:
         status, result, error, msg = "failed", None, "", None
         if not fn:
             error = "未注册任务处理器: %s" % kind
+        elif job.get("cancel_requested"):
+            status, error, msg = "cancelled", "用户取消", "已取消"
         else:
             try:
                 out = fn(payload, job)
@@ -448,6 +594,10 @@ class TaskManager:
                         status = "failed"
                         error = str(out.get("msg") or "任务返回失败")
                     msg = out.get("msg")
+            except TaskCancelled as exc:
+                status = "cancelled"
+                error = str(exc) or "用户取消"
+                msg = "已取消"
             except Exception as exc:
                 status = "failed"
                 error = "%s: %s" % (type(exc).__name__, exc)
@@ -474,6 +624,25 @@ def init(db_path, max_workers=DEFAULT_MAX_WORKERS, logger=None):
 
 def get():
     return _tm
+
+
+def _get_active():
+    tm = get()
+    if tm is None:
+        return None
+    return tm
+
+
+def check_cancel(jid):
+    tm = _get_active()
+    if tm is not None and jid:
+        tm.check_cancel(jid)
+
+
+def update_progress(jid, message=None, current=None, total=None, stage=None):
+    tm = _get_active()
+    if tm is not None and jid:
+        tm.set_progress(jid, message=message, current=current, total=total, stage=stage)
 
 
 def submit(kind, payload=None, dedup_key="", paths=None, message=""):

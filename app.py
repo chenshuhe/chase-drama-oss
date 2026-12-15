@@ -17,6 +17,7 @@ CN_TZ = timezone(timedelta(hours=8))
 from flask import Flask, Response, jsonify, request, render_template
 
 import auth
+import db_backup
 import enrich
 import folders
 import naming
@@ -119,35 +120,43 @@ def get_db():
     return conn
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
-def backup_db(keep=5):
-    """启动时备份数据库（使用 SQLite 在线备份 API，保留最近 keep 份）。"""
-    if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) == 0:
-        return None
-    try:
-        d = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "backups")
-        os.makedirs(d, exist_ok=True)
-        name = "chase-%s.db" % datetime.now(CN_TZ).strftime("%Y%m%d-%H%M%S")
-        dst = os.path.join(d, name)
-        src = sqlite3.connect(DB_PATH, timeout=30)
-        out = sqlite3.connect(dst)
+def backup_db(keep=None):
+    """备份数据库（委托 db_backup 模块，保留最近 keep 份；keep 默认读设置 BACKUP_KEEP）。"""
+    import db_backup
+    if keep is None:
         try:
-            src.backup(out)
-        finally:
-            out.close()
-            src.close()
-        files = sorted(f for f in os.listdir(d) if f.startswith("chase-") and f.endswith(".db"))
-        for old in files[:-keep]:
+            keep = settings.get_int("BACKUP_KEEP") or 5
+        except Exception:
+            keep = 5
+    return db_backup.backup_db(DB_PATH, keep=keep)
+
+
+def backup_loop():
+    """定时备份：启动已备份一次，之后按 BACKUP_INTERVAL_HOURS 补充，避免长期不重启没有新备份。"""
+    while True:
+        try:
+            hours = max(1, settings.get_int("BACKUP_INTERVAL_HOURS") or 24)
+            files = db_backup.list_backups(DB_PATH)
+            latest = 0
+            for f in files:
+                if os.path.basename(f["name"]).startswith("chase-"):
+                    try:
+                        latest = max(latest, os.path.getmtime(f["path"]))
+                    except OSError:
+                        pass
+            if latest == 0 or (time.time() - latest) >= hours * 3600:
+                out = backup_db()
+                if out:
+                    log("定时数据库备份完成: %s" % os.path.basename(out), "INFO")
+        except Exception as exc:
             try:
-                os.remove(os.path.join(d, old))
-            except OSError:
+                log("定时备份失败: %s" % exc, "WARN")
+            except Exception:
                 pass
-        return dst
-    except Exception as exc:
-        print(f"[warn] 数据库备份失败: {exc}", flush=True)
-        return None
+        time.sleep(300)
 
 
 def _column_exists(conn, table, col):
@@ -192,6 +201,9 @@ def _migrate(conn):
             message TEXT DEFAULT '',
             result TEXT DEFAULT '',
             error TEXT DEFAULT '',
+            cancel_requested INTEGER DEFAULT 0,
+            progress TEXT DEFAULT '',
+            parent_id INTEGER DEFAULT 0,
             created_at TEXT DEFAULT '',
             started_at TEXT DEFAULT '',
             finished_at TEXT DEFAULT ''
@@ -201,8 +213,17 @@ def _migrate(conn):
         CREATE INDEX IF NOT EXISTS idx_shows_enabled ON shows(enabled, id);
         """)
 
+    def _v3():
+        # 任务生命周期字段（取消/进度/重试关联）与备份配置
+        for col, ddl in (("cancel_requested", "INTEGER DEFAULT 0"),
+                         ("progress", "TEXT DEFAULT ''"),
+                         ("parent_id", "INTEGER DEFAULT 0")):
+            if not _column_exists(conn, "task_jobs", col):
+                conn.execute("ALTER TABLE task_jobs ADD COLUMN %s %s" % (col, ddl))
+
     _apply(1, "shows columns", _v1)
     _apply(2, "task_jobs and indexes", _v2)
+    _apply(3, "task lifecycle columns", _v3)
 
 
 def init_db():
@@ -1789,9 +1810,25 @@ def _show_paths(show_id):
             conn.close()
 
 
+def _task_center_state():
+    tm = task_manager.get()
+    if tm is not None:
+        return {"enabled": True, "running": bool(getattr(tm, "_started", False)
+                                                and not getattr(tm, "_stopped", False)),
+                "error": ""}
+    if _state.get("task_center_error"):
+        return {"enabled": False, "running": False, "error": _state["task_center_error"]}
+    return {"enabled": False, "running": False,
+            "error": "" if not _state.get("bootstrap_done") else "任务中心未初始化"}
+
+
 def _submit_job(kind, payload, dedup_key="", paths=None, message=""):
     tm = task_manager.get()
     if tm is None:
+        # 正式启动（bootstrap 已执行）后任务中心不可用：明确拒绝，不再静默降级为无队列线程
+        if _state.get("bootstrap_done"):
+            return {"id": None, "dedup": False, "status": "unavailable", "rejected": True,
+                    "msg": "任务中心不可用: %s" % (_state.get("task_center_error") or "未初始化")}
         return None
     return tm.submit(kind, payload=payload, dedup_key=dedup_key, paths=paths, message=message)
 
@@ -1802,9 +1839,11 @@ def submit_sync(show_id, manual=False):
     got = _submit_job("sync_show", {"show_id": show_id, "manual": bool(manual)},
                       dedup_key="show:%d" % show_id, paths=_show_paths(show_id),
                       message="同步 #%d" % show_id)
-    if got is None:  # 没有任务中心（独立脚本/测试）：保持旧行为
+    if got is None:  # 测试/独立脚本（bootstrap 未执行）：保持旧行为
         threading.Thread(target=sync_show, args=(show_id, manual), daemon=True).start()
         return {"id": None, "dedup": False, "status": "queued"}
+    if got.get("rejected"):
+        return got
     return got
 
 
@@ -1836,7 +1875,7 @@ def run_all():
     conn = get_db()
     rows = conn.execute("SELECT id, name, mount_path FROM shows WHERE enabled=1 ORDER BY id").fetchall()
     conn.close()
-    queued, deduped = 0, 0
+    queued, deduped, rejected = 0, 0, 0
     for row in rows:
         paths = []
         if row["name"]:
@@ -1849,12 +1888,18 @@ def run_all():
         if got is None:
             sync_show(row["id"])
             queued += 1
+        elif got.get("rejected"):
+            rejected += 1
         elif got.get("dedup"):
             deduped += 1
         else:
             queued += 1
     _state["last"] = now()
-    return {"ok": True, "count": len(rows), "queued": queued, "deduped": deduped}
+    out = {"ok": rejected == 0, "count": len(rows), "queued": queued, "deduped": deduped}
+    if rejected:
+        out["rejected"] = rejected
+        out["msg"] = "任务中心不可用，%d 个任务未能入队" % rejected
+    return out
 
 
 def scheduler_loop():
@@ -1980,8 +2025,10 @@ def api_interval(sid):
 
 @app.route("/api/shows/<int:sid>/sync", methods=["POST"])
 def api_sync_one(sid):
-    submit_sync(sid)
-    return jsonify({"ok": True})
+    got = submit_sync(sid)
+    if got.get("rejected"):
+        return jsonify({"ok": False, "msg": got.get("msg") or "任务中心不可用"}), 503
+    return jsonify({"ok": True, "job": got})
 
 
 @app.route("/api/shows/<int:sid>/bind/candidates")
@@ -2472,11 +2519,12 @@ def api_toggle(sid):
 @app.route("/api/sync", methods=["POST"])
 def api_sync_all():
     # 只入队，立即返回；实际并发由任务中心按 SYNC_MAX_WORKERS 控制
-    got = run_all() if task_manager.get() is not None else None
-    if got is None:
-        threading.Thread(target=run_all, daemon=True).start()
-        return jsonify({"ok": True})
-    return jsonify({"ok": True, **got})
+    if task_manager.get() is None and _state.get("bootstrap_done"):
+        st = _task_center_state()
+        return jsonify({"ok": False, "msg": "任务中心不可用: %s" % (st.get("error") or "未初始化")}), 503
+    got = run_all()
+    status = 200 if got.get("ok") else 503
+    return jsonify(got), status
 
 
 @app.route("/api/settings", methods=["GET"])
@@ -2572,7 +2620,8 @@ def api_status():
                     "theme": cfg.get("UI_THEME", "classic"),
                     "max_workers": task_manager.clamp_workers(
                         cfg.get("SYNC_MAX_WORKERS") or 2),
-                    "jobs": job_counts, "recent_jobs": recent_jobs})
+                    "jobs": job_counts, "recent_jobs": recent_jobs,
+                    "task_center": _task_center_state()})
 
 
 @app.route("/api/jobs")
@@ -2603,6 +2652,47 @@ def api_job_detail(jid):
     return jsonify({"ok": True, "job": job})
 
 
+@app.route("/api/jobs/<int:jid>/cancel", methods=["POST"])
+def api_job_cancel(jid):
+    tm = task_manager.get()
+    if tm is None:
+        return jsonify({"ok": False, "msg": "任务中心未启用"}), 404
+    r = tm.cancel(jid)
+    return jsonify(r), (200 if r.get("ok") else 400)
+
+
+@app.route("/api/jobs/<int:jid>/retry", methods=["POST"])
+def api_job_retry(jid):
+    tm = task_manager.get()
+    if tm is None:
+        return jsonify({"ok": False, "msg": "任务中心未启用"}), 404
+    r = tm.retry(jid)
+    if not r.get("ok"):
+        return jsonify(r), 400
+    return jsonify(r)
+
+
+@app.route("/api/backups")
+def api_backups():
+    rows = db_backup.list_backups(DB_PATH)
+    return jsonify({"ok": True, "backups": rows, "dir": db_backup.backup_dir(DB_PATH),
+                    "interval_hours": settings.get_int("BACKUP_INTERVAL_HOURS") or 24,
+                    "keep": settings.get_int("BACKUP_KEEP") or 5})
+
+
+@app.route("/api/backups/verify", methods=["POST"])
+def api_backup_verify():
+    body = request.get_json(silent=True) or {}
+    name = os.path.basename(str(body.get("name") or ""))
+    if not name:
+        return jsonify({"ok": False, "msg": "缺少备份文件名"}), 400
+    path = os.path.join(db_backup.backup_dir(DB_PATH), name)
+    if not os.path.isfile(path):
+        return jsonify({"ok": False, "msg": "备份不存在"}), 404
+    r = db_backup.verify_db(path)
+    return jsonify({"ok": True, "result": r}), (200 if r.get("ok") else 200)
+
+
 
 def _enrich_after(emby_id, name, tmdb_id=None):
     """新剧入库后补 TMDB 元数据（后台、best-effort）。"""
@@ -2623,14 +2713,29 @@ def _enrich_after(emby_id, name, tmdb_id=None):
 def api_enrich():
     body = request.get_json(silent=True) or {}
     libs = body.get("libs") or ["5530033", "539213"]
-    limit = int(body.get("limit") or 0)
+    try:
+        limit = max(0, int(body.get("limit") or 0))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "limit 必须是整数"}), 400
     with_eps = bool(body.get("episodes", False))
     if _state.get("running"):
         return jsonify({"ok": False, "msg": "同步进行中，稍后再试"}), 409
-    threading.Thread(target=enrich.enrich_library,
-                     kwargs={"lib_ids": libs, "limit": limit, "with_episodes": with_eps},
-                     daemon=True).start()
-    return jsonify({"ok": True, "msg": "已在后台补元数据"})
+    got = _submit_job("enrich_library",
+                      {"libs": libs, "limit": limit, "episodes": with_eps},
+                      dedup_key="enrich_library",
+                      paths=["/__emby_metadata_enrich__"],
+                      message="补全元数据（%d 个库）" % len(libs))
+    if got is None:  # 未执行 bootstrap 的测试/独立脚本
+        threading.Thread(target=enrich.enrich_library,
+                         kwargs={"lib_ids": libs, "limit": limit, "with_episodes": with_eps},
+                         daemon=True).start()
+        return jsonify({"ok": True, "msg": "已在后台补元数据"})
+    if got.get("rejected"):
+        return jsonify({"ok": False, "msg": got.get("msg") or "任务中心不可用"}), 503
+    if got.get("dedup"):
+        return jsonify({"ok": False, "msg": "补元数据任务正在进行中",
+                        "job": got}), 409
+    return jsonify({"ok": True, "msg": "已提交补元数据任务", "job": got})
 
 # ---------------------------------------------------------------- 影视同步（并入原 strm-sync）
 @app.route("/api/folders", methods=["GET"])
@@ -2653,11 +2758,16 @@ def api_folders():
 @app.route("/api/folders/<int:fid>/sync", methods=["POST"])
 def api_folder_sync(fid):
     got = folders.submit_folder(DB_PATH, fid)
-    if got is None:  # 任务中心未启动（独立/测试）：保持旧行为
+    if got is None:  # 未执行 bootstrap 的测试/独立脚本：保持旧行为
+        if _state.get("bootstrap_done"):
+            st = _task_center_state()
+            return jsonify({"ok": False, "msg": "任务中心不可用: %s" % (st.get("error") or "未初始化")}), 503
         if folders._state["running"]:
             return jsonify({"ok": False, "msg": "已有影视同步在跑"}), 409
         threading.Thread(target=folders.run_folder, args=(DB_PATH, fid), daemon=True).start()
         return jsonify({"ok": True})
+    if got.get("rejected"):
+        return jsonify({"ok": False, "msg": got.get("msg") or "任务中心不可用"}), 503
     return jsonify({"ok": True, "job": got})
 
 
@@ -2668,12 +2778,21 @@ def api_folders_sync():
         "SELECT id FROM folders WHERE enabled=1 ORDER BY id").fetchall()]
     conn.close()
     results = []
+    rejected = 0
+    if task_manager.get() is None and _state.get("bootstrap_done"):
+        st = _task_center_state()
+        return jsonify({"ok": False, "msg": "任务中心不可用: %s" % (st.get("error") or "未初始化")}), 503
     for fid in ids:
         got = folders.submit_folder(DB_PATH, fid)
         if got is None:
             folders.run_folder(DB_PATH, fid)
+        elif got.get("rejected"):
+            rejected += 1
         else:
             results.append(got)
+    if rejected:
+        return jsonify({"ok": False, "msg": "任务中心不可用，%d 个目录任务未入队" % rejected,
+                        "jobs": results}), 503
     return jsonify({"ok": True, "count": len(ids), "jobs": results})
 
 
@@ -2848,7 +2967,13 @@ def api_pending_rename():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "time": now(), "running": _state["running"]})
+    tc = _task_center_state()
+    ok = tc.get("running") or not _state.get("bootstrap_done")
+    body = {"status": "ok" if ok else "degraded", "time": now(),
+            "running": _state["running"], "task_center": tc}
+    if not ok:
+        return jsonify(body), 503
+    return jsonify(body)
 
 
 def _notify(text):
@@ -3023,12 +3148,25 @@ def bootstrap():
             p.get("emby_id"), p.get("name") or "", p.get("tmdb_id")))
         tm.register("labels", lambda p, j: _labels_bg(p.get("show_id"), p.get("emby_id")))
         tm.register("health_check", lambda p, j: _health_check())
+
+        def _enrich_job(p, j):
+            st = enrich.enrich_library(lib_ids=p.get("libs") or [],
+                                       limit=int(p.get("limit") or 0),
+                                       with_episodes=bool(p.get("episodes")))
+            if st.get("busy"):
+                return {"ok": False, "msg": "已有元数据补全在跑", "stat": st}
+            if st.get("error"):
+                return {"ok": False, "msg": st["error"], "stat": st}
+            return {"ok": True, "msg": "元数据补全完成: %s" % json.dumps(st, ensure_ascii=False),
+                    "stat": st}
+        tm.register("enrich_library", _enrich_job)
         folders.register_tasks(tm)
         tm.start()
         log("任务中心就绪，并发上限 %d" % task_manager.clamp_workers(
             settings.get_int("SYNC_MAX_WORKERS") or 2), "INFO")
     except Exception as exc:
-        log(f"任务中心启动失败（退回旧的后台线程方式）: {exc}", "WARN")
+        _state["task_center_error"] = str(exc)
+        log(f"任务中心启动失败（任务接口将返回 503，不再静默降级）: {exc}", "ERROR")
     try:
         import core as _core
         _root = getattr(_core, "LIB_ROOT", LIB_ROOT)
@@ -3054,6 +3192,8 @@ def bootstrap():
     threading.Thread(target=optimize_loop, daemon=True).start()
     threading.Thread(target=folders.scheduler_loop, args=(DB_PATH,), daemon=True).start()
     threading.Thread(target=enrich.enrich_missing_loop, args=(app,), daemon=True).start()
+    threading.Thread(target=backup_loop, daemon=True).start()
+    _state["bootstrap_done"] = True
     log(f"追剧助手启动，库路径 {LIB_PATH}")
 
 
@@ -3062,6 +3202,8 @@ def api_health_check():
     if not _state.get("health_running"):
         got = _submit_job("health_check", {}, dedup_key="health_check")
         if got is not None:
+            if got.get("rejected"):
+                return jsonify({"ok": False, "msg": got.get("msg") or "任务中心不可用"}), 503
             if got.get("dedup"):
                 return jsonify({"ok": False, "msg": "体检正在进行中"}), 409
             return jsonify({"ok": True, "running": True, "job": got})
@@ -3105,8 +3247,43 @@ except Exception as exc:
 auth.init_app(app)
 
 
+def shutdown_gracefully(timeout=10.0):
+    """优雅停机：停止接收新任务，等待运行中任务到安全检查点/完成，再退出进程。"""
+    _state["shutting_down"] = True
+    tm = task_manager.get()
+    if tm is not None:
+        try:
+            tm.stop(timeout=timeout)
+        except Exception:
+            pass
+    try:
+        conn = get_db()
+        conn.execute("UPDATE folder_logs SET status='failed', finished_at=? "
+                     "WHERE status='running'", (now(),))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
+    import signal
+    import sys
+
     bootstrap()
+
+    def _on_signal(signum, _frame):
+        try:
+            log("收到退出信号，开始优雅停机…", "INFO")
+            shutdown_gracefully(timeout=10.0)
+        finally:
+            sys.exit(0)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _on_signal)
+        except (ValueError, OSError):
+            pass
     app.run(host=os.environ.get("HOST", "0.0.0.0"),
             port=int(os.environ.get("PORT", "5152")),
             debug=False, threaded=True)

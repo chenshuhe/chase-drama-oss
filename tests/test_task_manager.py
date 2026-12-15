@@ -172,6 +172,116 @@ class TaskManagerTest(unittest.TestCase):
         self.assertEqual(TM.clamp_workers(9), 3)
         self.assertEqual(TM.clamp_workers("x"), 2)
 
+    def test_cancel_queued_immediately(self):
+        gate = threading.Event()
+
+        def work(p, job):
+            gate.wait(2)
+            return {"ok": True}
+
+        self.tm.register("work", work)
+        self.tm.start()
+        # 占满 2 个 worker
+        blockers = [self.tm.submit("work", {}, paths=["/lib/B%d" % i]) for i in range(2)]
+        time.sleep(0.1)
+        q = self.tm.submit("work", {}, paths=["/lib/Q"])
+        r = self.tm.cancel(q["id"])
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["status"], "cancelled")
+        j = self.tm.get(q["id"])
+        self.assertEqual(j["status"], "cancelled")
+        gate.set()
+        for b in blockers:
+            self.tm.wait(b["id"], timeout=5)
+
+    def test_cancel_running_at_checkpoint(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def work(p, job):
+            started.set()
+            # 模拟任务运行中的安全检查点
+            while not release.is_set():
+                self.tm.check_cancel(job["id"])
+                time.sleep(0.02)
+            return {"ok": True}
+
+        self.tm.register("work", work)
+        self.tm.start()
+        r = self.tm.submit("work", {}, paths=["/lib/C"])
+        self.assertTrue(started.wait(3))
+        c = self.tm.cancel(r["id"])
+        self.assertTrue(c["ok"])
+        self.assertEqual(c["status"], "cancelling")
+        time.sleep(0.08)  # 等待任务在下一个检查点看到取消标记
+        release.set()
+        j = self.tm.wait(r["id"], timeout=5)
+        self.assertEqual(j["status"], "cancelled")
+        self.assertEqual(j["error"], "用户取消")
+
+    def test_retry_creates_new_job_with_parent(self):
+        n = [0]
+
+        def work(p, job):
+            n[0] += 1
+            if n[0] == 1:
+                raise RuntimeError("first fail")
+            return {"ok": True}
+
+        self.tm.register("work", work)
+        self.tm.start()
+        r = self.tm.submit("work", {"x": 1}, dedup_key="k:1", paths=["/lib/R"])
+        j = self.tm.wait(r["id"], timeout=5)
+        self.assertEqual(j["status"], "failed")
+        rr = self.tm.retry(r["id"])
+        self.assertTrue(rr["ok"])
+        self.assertNotEqual(rr["id"], r["id"])
+        j2 = self.tm.wait(rr["id"], timeout=5)
+        self.assertEqual(j2["status"], "succeeded")
+        self.assertEqual(j2["parent_id"], r["id"])
+        # 原记录保持不变
+        old = self.tm.get(r["id"])
+        self.assertEqual(old["status"], "failed")
+
+    def test_retry_rejects_active_or_missing(self):
+        gate = threading.Event()
+
+        def work(p, job):
+            gate.wait(2)
+            return {"ok": True}
+
+        self.tm.register("work", work)
+        self.tm.start()
+        r = self.tm.submit("work", {}, paths=["/lib/RA"])
+        self.assertFalse(self.tm.retry(r["id"])["ok"])
+        gate.set()
+        self.tm.wait(r["id"], timeout=5)
+        self.assertFalse(self.tm.retry(99999)["ok"])
+
+    def test_progress_updates(self):
+        def work(p, job):
+            self.tm.set_progress(job["id"], message="处理中 1/2", current=1, total=2,
+                                 stage="write")
+            return {"ok": True}
+
+        self.tm.register("work", work)
+        self.tm.start()
+        r = self.tm.submit("work", {}, paths=["/lib/P"])
+        self.tm.wait(r["id"], timeout=5)
+        j = self.tm.get(r["id"])
+        self.assertEqual(j["progress"], {"current": 1, "total": 2, "stage": "write"})
+        self.assertEqual(j["message"], "处理中 1/2")
+
+    def test_stop_waits_for_running_and_rejects_new(self):
+        self.tm.stop()
+        r = self.tm.submit("work", {}, paths=["/lib/Stopped"])
+        self.assertTrue(r.get("rejected"))
+        self.assertIsNone(r.get("id"))
+
+    def test_recover_cancelled_status_in_counts(self):
+        c = self.tm.counts()
+        self.assertIn("cancelled", c)
+
 
 if __name__ == "__main__":
     unittest.main()

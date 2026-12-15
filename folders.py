@@ -795,7 +795,27 @@ def _after_write(target_path, dirs, is_movie):
         print("[folder] after_write 出错:", exc, flush=True)
 
 
-def run_folder(db_path, fid, forced=False):
+def _job_progress(job_id, **kw):
+    if not job_id:
+        return
+    try:
+        import task_manager
+        task_manager.update_progress(job_id, **kw)
+    except Exception:
+        pass
+
+
+def _job_check_cancel(job_id):
+    if not job_id:
+        return
+    try:
+        import task_manager
+        task_manager.check_cancel(job_id)
+    except ImportError:
+        pass
+
+
+def run_folder(db_path, fid, forced=False, job_id=None):
     """同步一个影视目录（按 fid 互斥；不同目录可并发，由任务中心控制并发度）。"""
     if not _claim_fid(fid):
         return {"ok": False, "msg": "该目录已有同步在跑"}
@@ -803,12 +823,12 @@ def run_folder(db_path, fid, forced=False):
         _state["running"] = True
         _state["current"] = str(fid)
     try:
-        return _run_folder(db_path, fid, forced)
+        return _run_folder(db_path, fid, forced, job_id=job_id)
     finally:
         _release_fid(fid)
 
 
-def _run_folder(db_path, fid, forced=False):
+def _run_folder(db_path, fid, forced=False, job_id=None):
     """目录同步主体。
 
     安全性约定：
@@ -821,6 +841,7 @@ def _run_folder(db_path, fid, forced=False):
     log_id = None
     res = {"new": 0, "skipped": 0, "errors": 0, "unresolved": 0, "total": 0, "details": []}
     status = "failed"
+    cancelled_exc = None
     try:
         try:
             conn = _db(db_path)
@@ -837,6 +858,8 @@ def _run_folder(db_path, fid, forced=False):
                                "VALUES(?,?,?, 'running')", (fid, f["alist_path"], now()))
             log_id = cur.lastrowid
             conn.commit()
+            _job_check_cancel(job_id)
+            _job_progress(job_id, message="扫描源目录 %s" % f["alist_path"], stage="scan")
             client = Alist()
             scan = None
             last_exc = None
@@ -870,6 +893,9 @@ def _run_folder(db_path, fid, forced=False):
                    getattr(scan, "elapsed_seconds", "-"), scan_complete))
             if problems:
                 res["details"].append("! 本次扫描不完整，保留上次完整快照: " + "；".join(problems))
+            _job_check_cancel(job_id)
+            _job_progress(job_id, message="解析并写入 %d 个文件" % len(files),
+                          current=0, total=len(files), stage="write")
 
             if not files:
                 if not scan_complete:
@@ -960,11 +986,16 @@ def _run_folder(db_path, fid, forced=False):
                         _spawn_bg("emby_refresh", _refresh, {"names": sorted(added)[:40]},
                                   dedup_key="emby_refresh:%d" % fid)
         except Exception as exc:
-            status = "failed"
-            res["errors"] = max(1, res["errors"])
-            res["details"].append("失败: %s" % exc)
-            print("[folder] error:", exc, flush=True)
-            print(traceback.format_exc(), flush=True)
+            if type(exc).__name__ == "TaskCancelled":
+                status = "cancelled"
+                res["details"].append("已取消")
+                cancelled_exc = exc
+            else:
+                status = "failed"
+                res["errors"] = max(1, res["errors"])
+                res["details"].append("失败: %s" % exc)
+                print("[folder] error:", exc, flush=True)
+                print(traceback.format_exc(), flush=True)
         if conn is not None and log_id is not None:
             try:
                 conn.execute("UPDATE folder_logs SET finished_at=?,status=?,new_count=?,skip_count=?,"
@@ -986,6 +1017,8 @@ def _run_folder(db_path, fid, forced=False):
                 conn.close()
         except Exception:
             pass
+    if cancelled_exc is not None:
+        raise cancelled_exc
     res["status"] = status
     return res
 
@@ -1025,7 +1058,8 @@ def _spawn_bg(kind, fn, payload, dedup_key="", paths=None):
 def register_tasks(tm):
     """把影视同步相关处理器注册到任务中心。"""
     def _folder_job(p, j):
-        out = run_folder(p.get("db_path"), int(p.get("fid")), bool(p.get("forced")))
+        out = run_folder(p.get("db_path"), int(p.get("fid")), bool(p.get("forced")),
+                         job_id=j.get("id"))
         st = out.get("status") if isinstance(out, dict) else None
         return {"ok": bool(out.get("ok", True)) and st not in ("failed", "missing"),
                 "msg": st or out.get("msg") or "", "data": out}
