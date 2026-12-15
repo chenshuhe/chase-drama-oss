@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>登录 · 追剧助手</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;display:grid;place-items:center;background:#f3f1ec;color:#22201c;
+       font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+  .box{width:min(92vw,380px);background:#fff;border:1px solid #e3ddd2;border-radius:14px;
+       padding:34px 30px 26px;box-shadow:0 12px 40px rgba(40,30,20,.08)}
+  .mark{width:38px;height:38px;border-radius:10px;display:grid;place-items:center;
+        background:#b3402f;color:#fff;font-size:17px;margin-bottom:18px}
+  h1{font-size:21px;margin:0 0 4px;letter-spacing:.02em}
+  .sub{margin:0 0 22px;color:#7c756b;font-size:13px}
+  label{display:block;font-size:12.5px;color:#6d675e;margin-bottom:14px}
+  input{display:block;width:100%;margin-top:6px;padding:10px 12px;font-size:14px;
+        border:1px solid #d9d2c6;border-radius:8px;background:#fcfbf8;color:#22201c}
+  input:focus{outline:none;border-color:#b3402f;box-shadow:0 0 0 3px rgba(179,64,47,.12)}
+  button{width:100%;padding:11px;border:0;border-radius:8px;background:#22201c;color:#fff;
+         font-size:14px;cursor:pointer;margin-top:4px}
+  button:hover{background:#3a352e}
+  .err{background:#fdeceb;color:#a3312a;border-radius:8px;padding:9px 12px;font-size:13px;margin:0 0 16px}
+  .tip{margin:20px 0 0;font-size:11.5px;color:#9a9287;line-height:1.6}
+</style>
+</head>
+<body>
+  <div class="box">
+    <div class="mark">▶</div>
+    <h1>追剧助手</h1>
+    <p class="sub">请登录以继续</p>
+    {% if error %}<p class="err">{{ error }}</p>{% endif %}
+    <form method="post" autocomplete="off">
+      <label>用户名<input name="username" type="text" required autofocus autocomplete="username"></label>
+      <label>密码<input name="password" type="password" required autocomplete="current-password"></label>
+      <button type="submit">登录</button>
+    </form>
+    <p class="tip">登录由「设置 → 安全与登录」中的开关控制，可随时关闭。<br>忘记密码可删除数据库中 settings 表的 AUTH_PASS / AUTH_ENABLED 行。</p>
+  </div>
+</body>
+</html>

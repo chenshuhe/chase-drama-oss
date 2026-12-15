@@ -1,9 +1,17 @@
 """Naming & parsing rules for strm-sync (v2).
 
 Pure functions only, so they can be unit-tested and reused by repair.py.
+
+统一命名层：路径生成（tv_relpath / movie_relpath）以 naming.py 为单一真源，
+本模块只做薄适配，保留原有接口签名供 folders.py 调用。
+解析类函数（parse_source / parse_existing / clean_show_name 等）是影视同步链路
+特有的能力（排序前缀、年份归一、历史 S01E01 错位修复），行为保持不变；
+它们依赖的 sanitize() 也保持原实现，不要用 naming.sanitize 替换。
 """
 import os
 import re
+
+import naming  # 单一真源：路径模板与季集路径生成
 
 MEDIA_EXTS = {
     "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "ts", "m4v",
@@ -97,7 +105,11 @@ def norm_show_name(name: str) -> str:
 
 
 def sanitize(part: str) -> str:
-    """Make a string safe as a path component (no length limit applied)."""
+    """解析链路用的清洗（删除非法字符、兜底 unknown），行为刻意保持不变。
+
+    路径生成请用 naming.tv_relpath / naming.movie_relpath，它们走 naming.sanitize
+    （替换非法字符为空格、按 UTF-8 字节截断），两条链路因此得到一致的路径。
+    """
     s = _BAD_FS.sub("", part or "")
     s = _CTRL.sub("", s)
     s = re.sub(r"\s+", " ", s)
@@ -105,6 +117,7 @@ def sanitize(part: str) -> str:
 
 
 def _truncate_bytes(s: str, limit: int) -> str:
+    """兼容保留：统一命名层后路径生成不再使用它（改由 naming.sanitize 控制长度）。"""
     if len(s.encode("utf-8")) <= limit:
         return s
     out, n = [], 0
@@ -220,24 +233,18 @@ def parse_source(show_raw: str, season_dir: str, fname: str) -> dict:
     }
 
 
-def tv_relpath(show: str, season: int, episode: int, title: str) -> str:
-    """Show/Season 01/Show - S01E01 - Title.strm (relative)."""
-    show = sanitize(show)
-    season = season if 0 < season <= 50 else 1
-    title = sanitize(title) or f"第{episode:02d}集"
-    ep_str = f"S{season:02d}E{episode:02d}"
-    file_name = f"{show} - {ep_str} - {title}.strm"
-    # keep each component under 255 bytes, then the whole path reasonable
-    file_name = _truncate_bytes(file_name, 230)
-    if not file_name.lower().endswith(".strm"):
-        file_name = _truncate_bytes(file_name, 225) + ".strm"
-    return f"{show}/Season {season:02d}/{file_name}"
+def tv_relpath(show: str, season: int, episode: int, title: str, template=None) -> str:
+    """统一到 naming.tv_relpath（含 NAME_TEMPLATE、season 0 特辑、字节级截断）。
+
+    settings.apply() 会把设置页的 NAME_TEMPLATE 写回 naming.DEFAULT_TV_TEMPLATE，
+    因此本转发自动获得热更新能力，影视同步链路不再使用硬编码路径。
+    """
+    return naming.tv_relpath(show, season, episode, title, template)
 
 
-def movie_relpath(show: str, fname: str = "") -> str:
-    """Movie/Year/Name.strm style: ShowName/ShowName.strm."""
-    show = sanitize(show)
-    return f"{show}/{_truncate_bytes(show, 100)}.strm"
+def movie_relpath(show: str, fname: str = "", year=None) -> str:
+    """统一到 naming.movie_relpath；保留 fname 位置参数兼容 folders.py 调用。"""
+    return naming.movie_relpath(show, fname, year)
 
 
 _EMBY_EP = re.compile(r"(?i)^S(\d{2})E(\d{1,4})$")

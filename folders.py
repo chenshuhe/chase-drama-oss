@@ -5,6 +5,7 @@
 """
 import json
 import os
+import shlex
 import sqlite3
 import threading
 import re
@@ -73,7 +74,13 @@ def restore_pending(db_path, pid, new_name=None, skip_after=False):
         return {"ok": False, "msg": "TMDB 仍搜不到「%s」，换个片名（中文名/英文名/带年份）再试" % name}
     files = json.loads(row.get("files") or "[]")
     target = row.get("target") or SYNC_MOVIE
-    clean = stage.clean_dir_name(name) or name
+    clean = stage.clean_dir_name(name)
+    # 修：清洗结果必须仍是合法的单层目录名，否则 /api/pending/rename 的
+    # 用户输入（如 '..'、'../../etc'）会拼出媒体库之外的写入路径。
+    if not clean or clean in (".", "..") or os.path.isabs(clean) \
+            or "/" in clean or "\\" in clean or ".." in clean:
+        conn.close()
+        return {"ok": False, "msg": "片名不合法：不能包含路径分隔符或 .."}
     entries = {}
     for i, fobj in enumerate(files):
         rel = fobj.get("rel") or ""
@@ -93,17 +100,23 @@ def restore_pending(db_path, pid, new_name=None, skip_after=False):
         conn.close()
         return {"ok": False, "msg": "写入失败: %s" % ("; ".join(samples) or errs)}
     src_root = PENDING_LIB if row.get("kind") != "conflict" else PENDING_CF
+    root_real = os.path.realpath(src_root)
     for fobj in files:
         rel = fobj.get("rel") or ""
-        if rel:
-            d = os.path.dirname(rel)
-            if d:
-                exec_script("rm -rf %s" % _SQ(os.path.join(src_root, d)), timeout=120)
+        if not rel:
+            continue
+        p = os.path.realpath(os.path.join(src_root, rel))
+        # 只删精确文件且必须仍在待处理目录内；不再用拼接目录的 rm -rf
+        if p == root_real or not p.startswith(root_real + os.sep):
+            continue
+        exec_script("rm -f %s" % _SQ(p), timeout=60)
     conn.execute("DELETE FROM pending_movies WHERE id=?", (pid,))
     conn.commit()
     conn.close()
     if dirs and not skip_after:
-        threading.Thread(target=_after_write, args=(target, dirs, True), daemon=True).start()
+        _spawn_bg("emby_after_write", _after_write,
+                  {"target_path": target, "dirs": dirs, "is_movie": True},
+                  dedup_key="emby_after_write:%s" % target, paths=[target])
     return {"ok": True, "msg": "已匹配「%s」并写回媒体库" % name}
 
 
@@ -121,6 +134,40 @@ MIGRATE_DB = os.environ.get("STRM_SYNC_DB", "/strm-sync/sync.db")
 
 _lock = threading.Lock()
 _state = {"running": False, "current": ""}
+_active_fids = set()
+_active_guard = threading.Lock()
+
+
+def _claim_fid(fid):
+    with _active_guard:
+        if fid in _active_fids:
+            return False
+        _active_fids.add(fid)
+        return True
+
+
+def _release_fid(fid):
+    with _active_guard:
+        _active_fids.discard(fid)
+        _state["running"] = bool(_active_fids)
+        _state["current"] = ",".join(str(x) for x in list(_active_fids)[:3])
+
+
+def folder_paths(db_path, fid):
+    """该目录任务需要占用的互斥路径：目标媒体目录 + Alist 挂载目录。"""
+    conn = None
+    try:
+        conn = _db(db_path)
+        row = conn.execute("SELECT target_path, alist_path FROM folders WHERE id=?",
+                           (fid,)).fetchone()
+        if not row:
+            return []
+        return [p for p in (row["target_path"], row["alist_path"]) if p]
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def now():
@@ -164,6 +211,8 @@ def init_tables(db_path):
             error_count INTEGER DEFAULT 0,
             details TEXT DEFAULT '[]'
         );
+        CREATE INDEX IF NOT EXISTS idx_folder_logs_fid ON folder_logs(folder_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_folders_enabled ON folders(enabled, id);
     """)
     conn.commit()
     # 首次启动：从旧 strm-sync 的 sync.db 导入目录配置与历史快照
@@ -405,7 +454,8 @@ def _write(target_base, items, show_log=None, alist_path=""):
 
 
 def _SQ(s):
-    return "'" + str(s).replace("'", "'\\''") + "'"
+    # 统一用标准库做 shell 转义
+    return shlex.quote(str(s))
 
 
 def _emby_lib_for(target_path):
@@ -423,8 +473,32 @@ def _emby_lib_for(target_path):
         return None
 
 
-def _scan_urls(target_base, timeout=300):
-    """扫描目标目录里所有 strm，返回 {url: [rel, ...]}（rel 相对 target_base）。"""
+_url_index = {}
+_url_index_lock = threading.Lock()
+URL_INDEX_TTL = 60
+
+
+def _invalidate_url_index(target_base=None):
+    with _url_index_lock:
+        if target_base is None:
+            _url_index.clear()
+        else:
+            _url_index.pop(target_base.rstrip("/"), None)
+
+
+def _scan_urls(target_base, timeout=300, refresh=False):
+    """扫描目标目录里所有 strm，返回 {url: [rel, ...]}（rel 相对 target_base）。
+
+    结果做短 TTL 进程内缓存，避免同一轮同步/去重/待处理恢复反复全量 find；
+    任何写入完成后立即失效对应目录缓存，保证去重判断不会用到过期索引。
+    """
+    key = target_base.rstrip("/")
+    now_ts = time.time()
+    if not refresh:
+        with _url_index_lock:
+            hit = _url_index.get(key)
+            if hit and now_ts - hit[0] < URL_INDEX_TTL:
+                return {u: list(rels) for u, rels in hit[1].items()}
     t = _SQ(target_base.rstrip("/"))
     script = ("find %s -name '*.strm' -type f 2>/dev/null | while IFS= read -r f; do "
               "printf '%%s\\t' \"$f\"; tr -d '\\r\\n' < \"$f\"; printf '\\n'; done"
@@ -441,6 +515,8 @@ def _scan_urls(target_base, timeout=300):
             continue
         rel = path[len(base):] if path.startswith(base) else path
         urls.setdefault(url, []).append(rel)
+    with _url_index_lock:
+        _url_index[key] = (time.time(), {u: list(r) for u, r in urls.items()})
     return urls
 
 
@@ -538,32 +614,73 @@ def _write_direct(target_base, items, is_movie, alist_path="", existing=None):
         else:
             by_top[top] = kept
 
+    def _allow_overwrite():
+        try:
+            import settings
+            return settings.get_bool("NFO_OVERWRITE")
+        except Exception:
+            return False
+
     def flush(batch):
+        """写入一批 nfo/strm。
+
+        默认（NFO_OVERWRITE=0）保持原有语义：已存在就 SKIP。
+        开启后改为「内容比较后再写」：用 base64 + cmp 精确比较现有文件与期望内容，
+        相同则 SAME（不动），不同则覆盖（UPD），这样 STREAM_BASE 变更、TMDB 元数据
+        补齐都会收敛到新内容。所有路径仍经 realpath 前缀校验与 shlex.quote 转义。
+        """
         nonlocal errs
         if not batch:
             return
+        import base64
         lines = []
+        skipped = set()
+        root_real = os.path.realpath(target_base)
+        allow_update = _allow_overwrite()
         for i, (kind, dst, data, _key) in enumerate(batch):
+            dst_real = os.path.realpath(dst)
+            # 修：所有写入目标必须落在目标媒体库内，阻断 ../ 路径穿越
+            if dst_real != root_real and not dst_real.startswith(root_real + os.sep):
+                errs += 1
+                skipped.add(i)
+                if len(samples) < 5:
+                    samples.append("越界路径已拒绝: " + dst[:100])
+                continue
             d = _SQ(os.path.dirname(dst))
-            if kind == "nfo":
-                import base64
-                b = base64.b64encode(data.encode("utf-8")).decode()
-                lines.append("mkdir -p %s; if [ -e %s ]; then echo SKIP%d; "
-                             "elif printf '%%s' %s | base64 -d > %s; then echo OK%d; else echo ERR%d; fi"
-                             % (d, _SQ(dst), i, _SQ(b), _SQ(dst), i, i))
+            p = _SQ(dst)
+            tp = _SQ(dst + ".chase_tmp")
+            b64 = _SQ(base64.b64encode(data.encode("utf-8")).decode())
+            # 临时文件 + 原子替换：写入中途失败不会留下半截 nfo/strm
+            write = ("if printf '%%s' %s | base64 -d > %s && mv -f %s %s; "
+                     "then echo OK%d; else rm -f %s; echo ERR%d; fi"
+                     % (b64, tp, tp, p, i, tp, i))
+            if allow_update:
+                branch = ("if printf '%%s' %s | base64 -d > %s && mv -f %s %s; "
+                          "then echo UPD%d; else rm -f %s; echo ERR%d; fi"
+                          % (b64, tp, tp, p, i, tp, i))
             else:
-                lines.append("mkdir -p %s; if [ -e %s ]; then echo SKIP%d; "
-                             "elif printf '%%s\\n' %s > %s; then echo OK%d; else echo ERR%d; fi"
-                             % (d, _SQ(dst), i, _SQ(data.rstrip("\n")), _SQ(dst), i, i))
+                branch = "echo SKIP%d" % i
+            lines.append(
+                "mkdir -p %s; "
+                "if [ ! -e %s ]; then %s; "
+                "elif printf '%%s' %s | base64 -d | cmp -s - %s; then echo SAME%d; "
+                "else %s; fi"
+                % (d, p, write, b64, p, i, branch))
+        if not lines:
+            return
         _code, out, _err = exec_script("\n".join(lines), timeout=600)
         for i, (kind, dst, _data, key) in enumerate(batch):
-            if ("OK%d" % i) in out:
+            if i in skipped:
+                continue
+            done = ("OK%d" % i) in out or ("UPD%d" % i) in out
+            unchanged = ("SAME%d" % i) in out or ("SKIP%d" % i) in out
+            if done:
                 if kind == "strm":
                     ok.append(key)
-            elif ("SKIP%d" % i) in out:
+            elif unchanged:
                 if kind == "strm":
                     skip.append(key)
-            elif kind == "strm":
+            else:
                 errs += 1
                 if len(samples) < 5:
                     samples.append(dst[:100])
@@ -579,7 +696,7 @@ def _write_direct(target_base, items, is_movie, alist_path="", existing=None):
         dirs.append(base)
         seasons = sorted({int(it.get("season") or 0) for _k, it in its} - {0})
         todo = []
-        for rel, text in stage.nfo_files(clean, is_movie, seasons):
+        for rel, text in stage.nfo_files(clean, is_movie, seasons, target_base=base):
             todo.append(("nfo", os.path.join(base, *rel.split("/")), text, None))
         for key, item in its:
             parts = [p for p in item["rel"].split("/") if p]
@@ -598,6 +715,10 @@ def _write_direct(target_base, items, is_movie, alist_path="", existing=None):
 
 def _after_write(target_path, dirs, is_movie):
     """入库后：显式触发 Emby 扫描 -> 轮询新条目 -> 补海报/简介/评分。"""
+    if isinstance(target_path, dict):  # 任务中心 payload
+        p = target_path
+        target_path, dirs, is_movie = (p.get("target_path") or "", p.get("dirs") or [],
+                                       bool(p.get("is_movie")))
     if not dirs:
         return
     try:
@@ -675,139 +796,203 @@ def _after_write(target_path, dirs, is_movie):
 
 
 def run_folder(db_path, fid, forced=False):
-    if not _lock.acquire(blocking=False):
-        return {"ok": False, "msg": "已有影视同步在跑"}
-    _state["running"] = True
-    conn = _db(db_path)
-    f = conn.execute("SELECT * FROM folders WHERE id=?", (fid,)).fetchone()
-    if not f:
-        conn.close()
-        _state["running"] = False
-        _lock.release()
-        return {"ok": False, "msg": "目录不存在"}
-    f = dict(f)
-    _state["current"] = f["alist_path"]
-    conn.execute("UPDATE folders SET last_sync=? WHERE id=?", (now(), fid))
-    conn.commit()
-    cur = conn.execute("INSERT INTO folder_logs(folder_id,alist_path,started_at,status) "
-                       "VALUES(?,?,?, 'running')", (fid, f["alist_path"], now()))
-    log_id = cur.lastrowid
-    conn.commit()
-    res = {"new": 0, "skipped": 0, "errors": 0, "unresolved": 0, "total": 0, "details": []}
-    status = "completed"
+    """同步一个影视目录（按 fid 互斥；不同目录可并发，由任务中心控制并发度）。"""
+    if not _claim_fid(fid):
+        return {"ok": False, "msg": "该目录已有同步在跑"}
+    with _active_guard:
+        _state["running"] = True
+        _state["current"] = str(fid)
     try:
-        client = Alist()
-        files = None
-        last_exc = None
-        for attempt in range(2):
-            try:
-                files = client.walk(f["alist_path"], on_log=lambda m: print("[folder]", m, flush=True))
-                break
-            except Exception as exc:  # alist 偶发列目录失败，等 20s 重试一次
-                last_exc = exc
-                if attempt == 0:
-                    time.sleep(20)
-                    client = Alist()
-        if files is None:
-            raise last_exc
-        if not files:
-            status = "empty"
-            res["details"] = ["源目录为空（Alist 中不存在或没有视频）"]
-        else:
-            is_movie = "电影" in f["library"]
-            entries, dupes, unresolved = _parse_files(files, is_movie)
-            snap = _snapshot(conn, fid)
-            res.update(total=len(entries), unresolved=unresolved)
-            new_items = [(k, v) for k, v in entries.items() if k not in snap]
-            dirs = []
-            if stage.STAGE_ENABLED:  # 旧暂存模式（默认关闭，兜底用）
-                base = stage.stage_base(fid)
-                stage.reset(base)
-                ok, skip, errs, samples = stage.write_local(
-                    base, new_items, lambda rel: _stream_url(rel, f["alist_path"]))
-                if ok:
-                    moved, pfailed = stage.promote(f, entries, ok, base)
-                    if pfailed:
-                        errs += len(pfailed)
-                        res["details"].append(f"! {len(pfailed)} 个文件搬运失败，保留在暂存区")
-                    ok = [k for k in ok if k in moved]
-            else:  # 直接写库：清洗名 + nfo + strm（existing 用于同 URL 去重）
-                if is_movie:
-                    keep_items, unmatched = [], []
-                    _cache = {}
-                    for k, v in new_items:
-                        s = v.get("show") or ""
-                        if s not in _cache:
-                            _cache[s] = _tmdb_ok(s)
-                        (keep_items if _cache[s] else unmatched).append((k, v))
-                    if unmatched:
-                        _write_direct(PENDING_LIB, unmatched, True, f["alist_path"])
-                        _grp = {}
-                        for k, v in unmatched:
-                            _grp.setdefault(v["show"], []).append(v)
-                        for s, vs in _grp.items():
-                            _files = [{"rel": x["rel"], "url_rel": x["url_rel"]} for x in vs]
-                            conn.execute(
-                                "INSERT INTO pending_movies(name,kind,alist_path,files,note,created_at,updated_at,target)"
-                                " VALUES(?,?,?,?,?,?,?,?)",
-                                (s, "unmatched", f["alist_path"], json.dumps(_files, ensure_ascii=False),
-                                 "auto", now(), now(), f["target_path"]))
-                        conn.commit()
-                        res["details"].append("未匹配 %d 部：已移入未匹配区，不加入 Emby" % len(_grp))
-                    new_items = keep_items
-                existing = _scan_urls(f["target_path"])
-                ok, skip, errs, samples, dirs, dedup = _write_direct(
-                    f["target_path"], new_items, is_movie, f["alist_path"],
-                    existing=existing)
-                if dedup:
-                    res["details"].append(f"同 URL 去重 {dedup} 个文件")
-            res["new"], res["errors"] = len(ok), errs
-            res["skipped"] = len(entries) - len(ok)
-            if samples:
-                res["details"].append("写入失败示例: " + "; ".join(samples))
-            if unresolved:
-                res["details"].append(f"! {unresolved} 个文件无法识别集数，已跳过")
-            added = {}
-            for k in ok:
-                s = entries[k]["show"]
-                added[s] = added.get(s, 0) + 1
-            for s, c in sorted(added.items(), key=lambda x: (-x[1], x[0]))[:100]:
-                res["details"].append(f"+ {s} ({c})")
-            kept = (snap & set(entries)) | set(ok) | set(skip)
-            conn.execute("INSERT OR REPLACE INTO folder_snapshots(folder_id,value) VALUES(?,?)",
-                         (fid, json.dumps(sorted(kept))))
-            status = "completed" if errs == 0 else "completed_with_errors"
-            if res["new"] > 0:
-                if dirs:
-                    threading.Thread(target=_after_write,
-                                     args=(f["target_path"], dirs, is_movie),
-                                     daemon=True).start()
+        return _run_folder(db_path, fid, forced)
+    finally:
+        _release_fid(fid)
+
+
+def _run_folder(db_path, fid, forced=False):
+    """目录同步主体。
+
+    安全性约定：
+    - 最外层 try/finally：无论成功/失败/提前返回，数据库连接只关闭一次、任务状态必定落盘；
+    - 部分扫描（文件上限截断 / 子目录失败 / 分页异常 / 超时）绝不覆盖已有完整快照；
+    - 只有确认写入成功或确认已存在的条目才进入快照；
+    - 根目录读取失败 / 超时由 walk 抛异常，进入 failed 分支，不会误判为「源目录为空」。
+    """
+    conn = None
+    log_id = None
+    res = {"new": 0, "skipped": 0, "errors": 0, "unresolved": 0, "total": 0, "details": []}
+    status = "failed"
+    try:
+        try:
+            conn = _db(db_path)
+            conn.execute("PRAGMA busy_timeout=10000")
+            f = conn.execute("SELECT * FROM folders WHERE id=?", (fid,)).fetchone()
+            if not f:
+                res["msg"] = "目录不存在"
+                status = "missing"
+                return {"ok": False, "msg": "目录不存在"}
+            f = dict(f)
+            conn.execute("UPDATE folders SET last_sync=? WHERE id=?", (now(), fid))
+            conn.commit()
+            cur = conn.execute("INSERT INTO folder_logs(folder_id,alist_path,started_at,status) "
+                               "VALUES(?,?,?, 'running')", (fid, f["alist_path"], now()))
+            log_id = cur.lastrowid
+            conn.commit()
+            client = Alist()
+            scan = None
+            last_exc = None
+            for attempt in range(2):
+                try:
+                    scan = client.walk(f["alist_path"],
+                                       on_log=lambda m: print("[folder]", m, flush=True))
+                    break
+                except Exception as exc:  # alist 偶发列目录失败，等 20s 重试一次
+                    last_exc = exc
+                    if attempt == 0:
+                        time.sleep(20)
+                        client = Alist()
+            if scan is None:
+                raise last_exc
+            files = list(scan)
+            scan_complete = bool(getattr(scan, "complete", True))
+            problems = []
+            if getattr(scan, "truncated", False):
+                problems.append("达到扫描文件上限（已读 %d 个）" % len(files))
+            failed_dirs = getattr(scan, "failed_dirs", None) or []
+            if failed_dirs:
+                problems.append("%d 个目录读取失败（如 %s）"
+                                % (len(failed_dirs), str(failed_dirs[0])[:80]))
+            if getattr(scan, "error", ""):
+                problems.append(str(scan.error)[:160])
+            res["details"].append(
+                "扫描: 目录 %s 个 / 文件 %s 个 / 耗时 %ss / 完整=%s"
+                % (getattr(scan, "scanned_dirs", "-"),
+                   getattr(scan, "scanned_files", len(files)),
+                   getattr(scan, "elapsed_seconds", "-"), scan_complete))
+            if problems:
+                res["details"].append("! 本次扫描不完整，保留上次完整快照: " + "；".join(problems))
+
+            if not files:
+                if not scan_complete:
+                    status = "partial"
+                    res["errors"] = max(1, res["errors"])
                 else:
-                    threading.Thread(target=_refresh, args=(sorted(added)[:40],), daemon=True).start()
-    except Exception as exc:
-        status = "failed"
-        res["errors"] = max(1, res["errors"])
-        res["details"].append("失败: %s" % exc)
-        print("[folder] error:", exc, flush=True)
-        print(traceback.format_exc(), flush=True)
-    conn.execute("UPDATE folder_logs SET finished_at=?,status=?,new_count=?,skip_count=?,"
-                 "error_count=?,details=? WHERE id=?",
-                 (now(), status, res["new"], res["skipped"], res["errors"],
-                  json.dumps(res["details"], ensure_ascii=False)[:4000], log_id))
-    conn.execute("UPDATE folders SET last_sync=?, last_msg=?, last_new=? WHERE id=?",
-                 (now(), (("完成: +%d 新增, %d 跳过" % (res["new"], res["skipped"]))
-                          if status != "failed" else (res["details"][-1] if res["details"] else "失败"))[:300],
-                  res["new"], fid))
-    conn.commit()
-    conn.close()
-    _state["running"] = False
-    _state["current"] = ""
-    _lock.release()
+                    status = "empty"
+                    res["details"].append("源目录为空（Alist 中不存在或没有视频）")
+            else:
+                is_movie = "电影" in f["library"]
+                entries, dupes, unresolved = _parse_files(files, is_movie)
+                snap = _snapshot(conn, fid)
+                res.update(total=len(entries), unresolved=unresolved)
+                new_items = [(k, v) for k, v in entries.items() if k not in snap]
+                dirs = []
+                ok, skip, errs = [], [], 0
+                if stage.STAGE_ENABLED:  # 旧暂存模式（默认关闭，兜底用）
+                    base = stage.stage_base(fid)
+                    stage.reset(base)
+                    ok, skip, errs, samples = stage.write_local(
+                        base, new_items, lambda rel: _stream_url(rel, f["alist_path"]))
+                    if ok:
+                        moved, pfailed = stage.promote(f, entries, ok, base)
+                        if pfailed:
+                            errs += len(pfailed)
+                            res["details"].append(f"! {len(pfailed)} 个文件搬运失败，保留在暂存区")
+                        ok = [k for k in ok if k in moved]
+                else:  # 直接写库：清洗名 + nfo + strm（existing 用于同 URL 去重）
+                    if is_movie:
+                        keep_items, unmatched = [], []
+                        _cache = {}
+                        for k, v in new_items:
+                            s = v.get("show") or ""
+                            if s not in _cache:
+                                _cache[s] = _tmdb_ok(s)
+                            (keep_items if _cache[s] else unmatched).append((k, v))
+                        if unmatched:
+                            _write_direct(PENDING_LIB, unmatched, True, f["alist_path"])
+                            _grp = {}
+                            for k, v in unmatched:
+                                _grp.setdefault(v["show"], []).append(v)
+                            for s, vs in _grp.items():
+                                _files = [{"rel": x["rel"], "url_rel": x["url_rel"]} for x in vs]
+                                conn.execute(
+                                    "INSERT INTO pending_movies(name,kind,alist_path,files,note,created_at,updated_at,target)"
+                                    " VALUES(?,?,?,?,?,?,?,?)",
+                                    (s, "unmatched", f["alist_path"], json.dumps(_files, ensure_ascii=False),
+                                     "auto", now(), now(), f["target_path"]))
+                            conn.commit()
+                            res["details"].append("未匹配 %d 部：已移入未匹配区，不加入 Emby" % len(_grp))
+                        new_items = keep_items
+                    existing = _scan_urls(f["target_path"])
+                    ok, skip, errs, samples, dirs, dedup = _write_direct(
+                        f["target_path"], new_items, is_movie, f["alist_path"],
+                        existing=existing)
+                    _invalidate_url_index(f["target_path"])
+                    if dedup:
+                        res["details"].append(f"同 URL 去重 {dedup} 个文件")
+                res["new"], res["errors"] = len(ok), errs
+                res["skipped"] = len(entries) - len(ok)
+                if samples:
+                    res["details"].append("写入失败示例: " + "; ".join(samples))
+                if unresolved:
+                    res["details"].append(f"! {unresolved} 个文件无法识别集数，已跳过")
+                added = {}
+                for k in ok:
+                    s = entries[k]["show"]
+                    added[s] = added.get(s, 0) + 1
+                for s, c in sorted(added.items(), key=lambda x: (-x[1], x[0]))[:100]:
+                    res["details"].append(f"+ {s} ({c})")
+                if scan_complete:
+                    # 仅完整扫描才允许推进全量快照
+                    kept = (snap & set(entries)) | set(ok) | set(skip)
+                    conn.execute("INSERT OR REPLACE INTO folder_snapshots(folder_id,value) VALUES(?,?)",
+                                 (fid, json.dumps(sorted(kept))))
+                    status = "completed" if errs == 0 else "completed_with_errors"
+                else:
+                    # 部分扫描：写入已确认的新文件，但保留旧快照，等待下次完整扫描
+                    status = "completed_with_errors" if errs else "partial"
+                if res["new"] > 0 or (dirs and not scan_complete):
+                    if dirs:
+                        _spawn_bg("emby_after_write", _after_write,
+                                  {"target_path": f["target_path"], "dirs": dirs,
+                                   "is_movie": is_movie},
+                                  dedup_key="emby_after_write:%s" % f["target_path"],
+                                  paths=[f["target_path"]])
+                    else:
+                        _spawn_bg("emby_refresh", _refresh, {"names": sorted(added)[:40]},
+                                  dedup_key="emby_refresh:%d" % fid)
+        except Exception as exc:
+            status = "failed"
+            res["errors"] = max(1, res["errors"])
+            res["details"].append("失败: %s" % exc)
+            print("[folder] error:", exc, flush=True)
+            print(traceback.format_exc(), flush=True)
+        if conn is not None and log_id is not None:
+            try:
+                conn.execute("UPDATE folder_logs SET finished_at=?,status=?,new_count=?,skip_count=?,"
+                             "error_count=?,details=? WHERE id=?",
+                             (now(), status, res["new"], res["skipped"], res["errors"],
+                              json.dumps(res["details"], ensure_ascii=False)[:4000], log_id))
+                if status.startswith("completed"):
+                    last_msg = "完成: +%d 新增, %d 跳过" % (res["new"], res["skipped"])
+                else:
+                    last_msg = (res["details"][-1] if res["details"] else status)
+                conn.execute("UPDATE folders SET last_sync=?, last_msg=?, last_new=? WHERE id=?",
+                             (now(), last_msg[:300], res["new"], fid))
+                conn.commit()
+            except Exception as exc:
+                print("[folder] 写任务状态失败:", exc, flush=True)
+    finally:
+        try:
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
     res["status"] = status
     return res
 
 
 def _refresh(names):
+    if isinstance(names, dict):
+        names = names.get("names") or []
     try:
         emby = Emby()
         for name in names:
@@ -821,18 +1006,60 @@ def _refresh(names):
         pass
 
 
+def _spawn_bg(kind, fn, payload, dedup_key="", paths=None):
+    """后台子任务统一进入任务中心；没有任务中心（独立调用/测试）时降级为守护线程。"""
+    try:
+        import task_manager
+        tm = task_manager.get()
+        if tm is not None:
+            got = tm.submit(kind, payload=payload, dedup_key=dedup_key, paths=paths)
+            if got:
+                return got
+    except Exception as exc:
+        print("[folder] 提交任务中心失败，降级为直接线程:", exc, flush=True)
+    t = threading.Thread(target=fn, args=(payload,), daemon=True)
+    t.start()
+    return None
+
+
+def register_tasks(tm):
+    """把影视同步相关处理器注册到任务中心。"""
+    def _folder_job(p, j):
+        out = run_folder(p.get("db_path"), int(p.get("fid")), bool(p.get("forced")))
+        st = out.get("status") if isinstance(out, dict) else None
+        return {"ok": bool(out.get("ok", True)) and st not in ("failed", "missing"),
+                "msg": st or out.get("msg") or "", "data": out}
+
+    tm.register("folder_sync", _folder_job)
+    tm.register("emby_after_write", lambda p, j: _after_write(p) or {"ok": True})
+    tm.register("emby_refresh", lambda p, j: _refresh(p) or {"ok": True})
+
+
+def submit_folder(db_path, fid, forced=False):
+    """提交一个目录同步任务到任务中心；未初始化时返回 None。"""
+    try:
+        import task_manager
+        tm = task_manager.get()
+        if tm is None:
+            return None
+        return tm.submit("folder_sync", {"db_path": db_path, "fid": int(fid),
+                                         "forced": bool(forced)},
+                         dedup_key="folder:%d" % int(fid),
+                         paths=folder_paths(db_path, fid))
+    except Exception:
+        return None
+
+
 def scheduler_loop(db_path):
     while True:
         time.sleep(60)
         try:
             conn = _db(db_path)
             rows = conn.execute("SELECT id,last_sync,interval_min FROM folders WHERE enabled=1").fetchall()
-            last = conn.execute("SELECT last_sync FROM folders WHERE enabled=1 AND last_sync<>'' "
-                                "ORDER BY last_sync DESC LIMIT 1").fetchone()
             conn.close()
-            if _state["running"] or not rows:
+            if not rows:
                 continue
-            # 每轮只同步一个，且与 last_sync 相隔至少 interval_min
+            # 到点的目录都提交到任务中心（同一目录 dedup，不会重复入队）
             now_dt = datetime.now(CN_TZ).replace(tzinfo=None)
             for r in rows:
                 due = True
@@ -842,8 +1069,10 @@ def scheduler_loop(db_path):
                         due = (now_dt - lt) >= timedelta(minutes=int(r["interval_min"] or 120))
                     except ValueError:
                         due = True
-                if due:
-                    threading.Thread(target=run_folder, args=(db_path, r["id"]), daemon=True).start()
-                    break
+                if not due:
+                    continue
+                got = submit_folder(db_path, r["id"])
+                if got is None:
+                    run_folder(db_path, r["id"])
         except Exception:
             time.sleep(120)

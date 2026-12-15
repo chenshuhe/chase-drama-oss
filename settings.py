@@ -7,13 +7,41 @@
 
 注意：DB_PATH、PORT 属于启动参数，不在本模块管理，改动需重启容器。
 """
+import hashlib
 import json
 import os
+import re
+import secrets
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 
 CN_TZ = timezone(timedelta(hours=8))
+
+# 登录密码用 PBKDF2-HMAC-SHA256 + 随机盐保存，绝不存明文
+PBKDF2_ROUNDS = 120000
+
+
+def hash_password(pw):
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", str(pw).encode("utf-8"),
+                             bytes.fromhex(salt), PBKDF2_ROUNDS)
+    return "pbkdf2_sha256$%d$%s$%s" % (PBKDF2_ROUNDS, salt, dk.hex())
+
+
+def verify_password(pw, stored):
+    """支持两种存储：网页设置保存的 PBKDF2 哈希，以及 .env / 环境变量的明文（兼容）。"""
+    s = str(stored or "")
+    try:
+        alg, rounds, salt, expect = s.split("$", 3)
+        if alg != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", str(pw).encode("utf-8"),
+                                 bytes.fromhex(salt), int(rounds))
+        return secrets.compare_digest(dk.hex(), expect)
+    except Exception:
+        # 不是哈希格式时按明文比较（用 compare_digest 避免时序侧信道）
+        return bool(s) and secrets.compare_digest(str(pw), s)
 
 # ------------------------------------------------------------------ 字段定义
 # type: text / url / int / bool / select(secret=True 时按密码处理)
@@ -131,6 +159,50 @@ GROUPS = [
              "hint": "自动订阅换源时，低于该评分的候选不会被选中。"},
             {"key": "NOTIFY_URL", "label": "体检通知地址", "type": "text", "default": "",
              "hint": "留空则不推送。可填企业微信机器人 Webhook、Server酱地址，或任意接收 JSON {\"text\": ...} 的地址。"},
+            {"key": "SHARE_ROOT", "label": "Alist 侧追剧挂载根", "type": "text",
+             "default": "/追剧",
+             "hint": "新建追剧的 mount_path 与换源临时目录都基于它；修改后即时生效（原来此项无法在网页配置）。"},
+            {"key": "NFO_OVERWRITE", "label": "更新已存在的 strm / nfo", "type": "bool", "default": "0",
+             "hint": "默认关闭（保持原有行为：文件已存在就跳过）。开启后，播放地址或元数据变化时会覆盖更新，"
+                     "并自动补齐此前 TMDB 查询失败而缺少 tmdb id 的基础 nfo。"},
+        ],
+    },
+    {
+        "id": "tasks", "title": "任务与扫描",
+        "desc": "统一任务中心的并发度与扫描上限。并发过高可能压慢网盘/Alist，建议保持默认。",
+        "fields": [
+            {"key": "SYNC_MAX_WORKERS", "label": "同步并发任务数", "type": "int",
+             "default": "2", "min": 1, "max": 3,
+             "hint": "默认 2，可配置 1–3。同一部剧、同一目标路径（含父子目录）不会并发执行。"},
+            {"key": "ALIST_SCAN_MAX_FILES", "label": "单次扫描文件上限", "type": "int",
+             "default": "60000", "min": 100, "max": 500000,
+             "hint": "超过上限时本次扫描标记为不完整：只补新增文件，不替换全量快照。"},
+            {"key": "ALIST_SCAN_TIMEOUT", "label": "单次扫描超时（秒）", "type": "int",
+             "default": "420", "min": 30, "max": 7200,
+             "hint": "扫描超时按任务失败处理，不会清空已有快照。"},
+        ],
+    },
+    {
+        "id": "appearance", "title": "外观",
+        "desc": "切换整套界面主题。三套主题的布局与组件形态完全不同，保存后刷新页面生效。",
+        "fields": [
+            {"key": "UI_THEME", "label": "界面主题", "type": "select",
+             "options": [["classic", "经典 · 放映室（原有）"],
+                         ["editorial", "编辑 · 亮色排版"],
+                         ["cards", "卡片 · 移动优先"]],
+             "default": "classic"},
+        ],
+    },
+    {
+        "id": "security", "title": "安全与登录",
+        "desc": "⚠️ 默认关闭，方便内网免登录使用。开启后所有页面与 API 都需要登录；"
+                "强烈建议在任何非完全可信的网络里开启，并避免把 docker.sock 暴露给本应用。",
+        "fields": [
+            {"key": "AUTH_ENABLED", "label": "启用登录鉴权", "type": "bool", "default": "0",
+             "hint": "开启前请先设置登录密码；保存后立即生效，刷新页面会跳转到登录页。"},
+            {"key": "AUTH_USER", "label": "登录用户名", "type": "text", "default": "admin"},
+            {"key": "AUTH_PASS", "label": "登录密码", "type": "text", "secret": True, "default": "",
+             "hint": "至少 8 位。密码以 PBKDF2 哈希保存，不会回显；留空表示不修改。"},
         ],
     },
 ]
@@ -140,6 +212,10 @@ for _g in GROUPS:
     for _f in _g["fields"]:
         _f.setdefault("env", _f["key"])
         FIELDS[_f["key"]] = _f
+
+# 会话签名密钥：首次启动自动生成并持久化，不在设置页展示
+FIELDS["SESSION_SECRET"] = {"key": "SESSION_SECRET", "type": "text",
+                            "secret": True, "default": "", "env": "SESSION_SECRET"}
 
 _lock = threading.Lock()
 _db_path = None
@@ -153,9 +229,12 @@ def _connect():
 
 
 def init(db_path):
-    """由 bootstrap 调用；建表并确保可读。"""
+    """建表并确保可读（模块级也会调用，兼容 WSGI 启动）。"""
     global _db_path
     _db_path = db_path
+    d = os.path.dirname(os.path.abspath(db_path))
+    if d:
+        os.makedirs(d, exist_ok=True)
     conn = _connect()
     conn.execute("""
         CREATE TABLE IF NOT EXISTS settings (
@@ -326,6 +405,15 @@ def _validate_one(key, raw):
         return json.dumps(rules, ensure_ascii=False), None
     if key in ("EMBY_URL", "ALIST_URL") and not val:
         return None, f"{f['label']} 不能为空"
+    # 安全：限制 docker.sock 路径与容器名，避免网页配置被滥用为宿主机 RCE 跳板
+    if key == "DOCKER_SOCK" and val:
+        if ".." in val or not (val.startswith("/var/run/") or val.startswith("/run/")):
+            return None, "Docker Socket 路径不合法（只允许 /var/run/ 或 /run/ 下）"
+    if key == "EMBY_CONTAINER" and val:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", val):
+            return None, "容器名只能包含字母、数字、点、下划线和连字符"
+    if key == "AUTH_PASS" and val and len(val) < 8:
+        return None, "登录密码至少 8 位"
     return val, None
 
 
@@ -349,7 +437,8 @@ def save(values):
         val, err = _validate_one(key, raw)
         if err:
             return False, err
-        clean[key] = val
+        # 登录密码只存 PBKDF2 哈希，绝不落明文
+        clean[key] = hash_password(val) if key == "AUTH_PASS" else val
     with _lock:
         conn = _connect()
         try:
@@ -404,6 +493,10 @@ def apply():
     core.LIB_ROOT = lib_root + "/追剧"
     core.LIB_PATH = lib_path
     core.STREAM_BASE = stream_base
+    # 修：这两个值原来只是 app.py 导入时的快照，网页改配置后不跟着变（配置漂移）
+    share_root = (v.get("SHARE_ROOT") or "/追剧").rstrip("/") or "/追剧"
+    core.SHARE_ROOT = share_root
+    core.MOUNT_ROOT = share_root
 
     try:
         import folders
@@ -443,7 +536,13 @@ def apply():
 # ------------------------------------------------------------------ 连接测试
 def _http_json(url, timeout=8, opener=None):
     import json
+    import urllib.error
+    import urllib.parse
     import urllib.request
+    p = urllib.parse.urlsplit(str(url or ""))
+    # 修：连通性测试的 URL 原来未校验，可传 file:// / 云元数据地址做 SSRF
+    if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
+        raise ValueError("不允许的 URL（仅支持 http/https）")
     req = urllib.request.Request(url, headers={"User-Agent": "chase-drama/1.0"})
     op = opener or urllib.request.build_opener()
     with op.open(req, timeout=timeout) as resp:
@@ -473,9 +572,19 @@ def _err_text(exc):
 def test(target, values=None):
     """用「未保存的表单值 + 已存配置」测试连通性，返回 [{target, ok, msg}]。"""
     merged = resolved()
+    form_errors = []
     for k, v in (values or {}).items():
-        if k in FIELDS and v is not None and not (FIELDS[k].get("secret") and str(v).strip() == ""):
-            merged[k] = str(v).strip()
+        if k not in FIELDS or v is None:
+            continue
+        if FIELDS[k].get("secret") and str(v).strip() == "":
+            continue
+        # 修：表单值原来直接合入并发起请求，绕过 _validate_one，形成 SSRF。
+        # 现在统一走校验（非法 scheme、非法容器名等会被拒绝）。
+        val, err = _validate_one(k, v)
+        if err:
+            form_errors.append(f"{k}: {err}")
+            continue
+        merged[k] = val
 
     alist = (merged.get("ALIST_URL") or "").rstrip("/")
     emby = (merged.get("EMBY_URL") or "").rstrip("/")
@@ -552,4 +661,6 @@ def test(target, values=None):
         else:
             out.append({"target": t, "ok": False, "msg": "未知测试目标"})
 
+    for e in form_errors:
+        out.append({"target": "form", "ok": False, "msg": e})
     return out

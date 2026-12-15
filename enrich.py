@@ -22,12 +22,33 @@ def log(msg):
 
 
 def login():
+    """统一取 (token, uid)：优先用设置页的 Emby API Key，否则用账号密码登录。"""
+    try:
+        import settings
+        key = (settings.get("EMBY_API_KEY") or "").strip()
+        base = (settings.get("EMBY_URL") or "").rstrip("/")
+    except Exception:
+        key, base = "", ""
+    base = base or core.EMBY
+    if key:
+        try:
+            d = core._req(base + "/emby/Users/Query?Limit=1", "GET",
+                          headers={"X-Emby-Token": key}, timeout=15)
+            items = d.get("Items") or []
+            return key, (items[0].get("Id") if items else "")
+        except Exception:
+            pass  # Key 失效时回落到账号密码
     em = core.Emby()
-    res = core._req(core.EMBY + "/emby/Users/authenticatebyname", "POST",
+    if not em.user and not em.password:
+        raise RuntimeError("未配置 Emby 凭据：请在「设置 → Emby」填写 API Key 或账号密码")
+    res = core._req(base + "/emby/Users/authenticatebyname", "POST",
                     {"Username": em.user, "Pw": em.password},
                     {"X-Emby-Authorization": 'MediaBrowser Client="chase-drama", Device="dsh", '
                                              'DeviceId="chase-drama-1", Version="1.0"'})
-    return res.get("AccessToken"), res.get("User", {}).get("Id")
+    tok = (res.get("AccessToken") or "").strip()
+    if not tok:
+        raise RuntimeError("Emby 登录失败：请检查设置页的 Emby 地址 / API Key / 账号密码")
+    return tok, (res.get("User") or {}).get("Id")
 
 
 def list_series(meta, uid, lib_ids):
@@ -256,10 +277,16 @@ def enrich_movies(lib_ids, limit=0, only_missing=True, quiet=False, item_ids=Non
         _lock.release()
 
 def _emby_path(target_path):
-    """宿主路径 /volume_img/xiaoya/... 与 Emby 容器 /media/... 互转。"""
+    """把应用侧媒体路径映射到 Emby 侧路径（不再硬编码 xiaoya 路径）。"""
+    try:
+        import settings
+        lib_root = (settings.get("LIBRARY_ROOT") or "").rstrip("/")
+        mount = (settings.get("EMBY_MOUNT") or "").rstrip("/") or "/media"
+    except Exception:
+        lib_root, mount = "", "/media"
     tp = (target_path or "").rstrip("/")
-    if tp.startswith("/volume_img/xiaoya"):
-        return "/media" + tp[len("/volume_img/xiaoya"):]
+    if lib_root and (tp == lib_root or tp.startswith(lib_root + "/")):
+        return mount + tp[len(lib_root):]
     return tp
 
 
@@ -327,18 +354,34 @@ def enrich_movies_path(target_path, limit=0, quiet=False):
         return {"ok": ok, "skip": skip, "fail": fail, "total": len(todo), "items": len(items)}
 
 
+def _library_ids(meta, collection_type):
+    """运行时查 Emby 库 ID，不再硬编码 xiaoya 环境的 ID。"""
+    try:
+        libs = meta.get_json("/Library/VirtualFolders", timeout=30) or []
+        return [str(x["ItemId"]) for x in libs
+                if x.get("ItemId") and (x.get("CollectionType") or "") == collection_type]
+    except Exception:
+        return []
+
+
 def enrich_missing_loop(app_mod):
-    """后台线程：定期给缺封面/简介的剧集补元数据（只处理综艺/追剧库，不分集）。"""
+    """后台线程：定期给缺封面/简介的剧集补元数据（自动发现 Emby 库，不分集）。"""
     while True:
         time.sleep(1800)
         try:
-            enrich_library(["5530033", "539213"], limit=30, with_episodes=False, only_missing=True, quiet=True)
+            token, uid = login()
+            if not token:
+                continue
+            meta = M.EmbyMeta(token=token, uid=uid)
+            tv_libs = _library_ids(meta, "tvshows")
+            if tv_libs:
+                enrich_library(tv_libs, limit=30, with_episodes=False,
+                               only_missing=True, quiet=True)
+            movie_libs = _library_ids(meta, "movies")
+            if movie_libs:
+                enrich_movies(movie_libs, limit=30, only_missing=True, quiet=True)
         except Exception as exc:
             log(f"后台补元数据异常: {exc}")
-        try:
-            enrich_movies(["112395"], limit=30, only_missing=True, quiet=True)
-        except Exception as exc:
-            log(f"后台补电影元数据异常: {exc}")
 
 
 def main():

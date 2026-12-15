@@ -261,9 +261,10 @@ def tidy_show(show, root, log=print):
 
         if (renamed or dropped) and sid:
             try:
-                core.Emby(token=token).refresh_series(sid)
-            except Exception:
-                pass
+                # core.Emby 构造函数不接受任何参数，token 由 api() 内部登录取得
+                core.Emby().refresh_series(sid)
+            except Exception as exc:
+                log(f"刷新 Emby 剧集失败: {exc}")
         if tv_id and sid:
             for sn in tmdb_eps:
                 try:

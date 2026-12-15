@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import sqlite3
 import threading
 import time
@@ -15,6 +16,7 @@ CN_TZ = timezone(timedelta(hours=8))
 
 from flask import Flask, Response, jsonify, request, render_template
 
+import auth
 import enrich
 import folders
 import naming
@@ -23,12 +25,30 @@ import metadata
 import tidy
 import quality
 import settings
+import task_manager
 from core import (Alist, Emby, LIB_PATH, LIB_ROOT, MOUNT_ROOT, SHARE_ROOT,
                   STREAM_BASE, detect_platform, exec_script, pansou_search,
                   parse_share_url, share_url)
 
-DB_PATH = os.environ.get("DB_PATH", "/app/chase.db")
+DB_PATH = os.environ.get("DB_PATH", "/data/chase.db")
 SYNC_INTERVAL = int(os.environ.get("SYNC_INTERVAL", "600"))
+
+# 三套主题：classic 为原有暗色「放映室」主题，另外两套布局与组件形态完全不同
+THEMES = {
+    "classic": "index.html",
+    "editorial": "theme-editorial.html",
+    "cards": "theme-cards.html",
+}
+THEME_LABELS = {
+    "classic": "经典 · 放映室",
+    "editorial": "编辑 · 亮色排版",
+    "cards": "卡片 · 移动优先",
+}
+
+
+def _theme():
+    t = (settings.get("UI_THEME") or "classic").strip().lower()
+    return t if t in THEMES else "classic"
 
 app = Flask(__name__)
 _lock = threading.Lock()
@@ -44,10 +64,13 @@ def _reload_runtime():
     """设置保存后，把配置同步到 core/app 模块的全局变量（立即生效）。"""
     settings.apply()
     import core
-    global LIB_PATH, LIB_ROOT, STREAM_BASE
+    global LIB_PATH, LIB_ROOT, STREAM_BASE, MOUNT_ROOT, SHARE_ROOT
     LIB_PATH = core.LIB_PATH
     LIB_ROOT = core.LIB_ROOT
     STREAM_BASE = core.STREAM_BASE
+    # 修：这两个是 app.py 导入时的快照，原来热更新没同步，改路径后仍用旧值
+    MOUNT_ROOT = getattr(core, "MOUNT_ROOT", MOUNT_ROOT)
+    SHARE_ROOT = getattr(core, "SHARE_ROOT", SHARE_ROOT)
 
 
 def _settings_payload():
@@ -89,7 +112,97 @@ def _settings_payload():
 def get_db():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=10000")
+    except sqlite3.Error:
+        pass
     return conn
+
+
+SCHEMA_VERSION = 2
+
+
+def backup_db(keep=5):
+    """启动时备份数据库（使用 SQLite 在线备份 API，保留最近 keep 份）。"""
+    if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) == 0:
+        return None
+    try:
+        d = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "backups")
+        os.makedirs(d, exist_ok=True)
+        name = "chase-%s.db" % datetime.now(CN_TZ).strftime("%Y%m%d-%H%M%S")
+        dst = os.path.join(d, name)
+        src = sqlite3.connect(DB_PATH, timeout=30)
+        out = sqlite3.connect(dst)
+        try:
+            src.backup(out)
+        finally:
+            out.close()
+            src.close()
+        files = sorted(f for f in os.listdir(d) if f.startswith("chase-") and f.endswith(".db"))
+        for old in files[:-keep]:
+            try:
+                os.remove(os.path.join(d, old))
+            except OSError:
+                pass
+        return dst
+    except Exception as exc:
+        print(f"[warn] 数据库备份失败: {exc}", flush=True)
+        return None
+
+
+def _column_exists(conn, table, col):
+    return col in {r[1] for r in conn.execute("PRAGMA table_info(%s)" % table)}
+
+
+def _migrate(conn):
+    """版本化迁移：每一步都幂等，重复执行安全。"""
+    conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations ("
+                 "version INTEGER PRIMARY KEY, applied_at TEXT, note TEXT)")
+    done = {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
+
+    def _apply(version, note, fn):
+        if version in done:
+            return
+        fn()
+        conn.execute("INSERT OR REPLACE INTO schema_migrations(version,applied_at,note) "
+                     "VALUES(?,?,?)", (version, now(), note))
+
+    def _v1():
+        # 追剧表历史增量列（旧库补列，新库无操作）
+        for col, ddl in (
+                ("interval_min", "INTEGER DEFAULT 10"), ("tidy", "INTEGER DEFAULT 1"),
+                ("mode", "TEXT DEFAULT 'share'"), ("dest_fid", "TEXT"),
+                ("auto", "INTEGER DEFAULT 0"), ("search_kw", "TEXT"),
+                ("last_opt", "TEXT"), ("spec", "TEXT"),
+                ("score", "INTEGER DEFAULT 0"), ("needs_rebuild", "INTEGER DEFAULT 0"),
+                ("tmdb_id", "INTEGER"), ("tmdb_name", "TEXT")):
+            if not _column_exists(conn, "shows", col):
+                conn.execute("ALTER TABLE shows ADD COLUMN %s %s" % (col, ddl))
+
+    def _v2():
+        # 统一任务中心表 + 常用查询索引
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS task_jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            dedup_key TEXT DEFAULT '',
+            paths TEXT DEFAULT '[]',
+            payload TEXT DEFAULT '{}',
+            status TEXT NOT NULL DEFAULT 'queued',
+            message TEXT DEFAULT '',
+            result TEXT DEFAULT '',
+            error TEXT DEFAULT '',
+            created_at TEXT DEFAULT '',
+            started_at TEXT DEFAULT '',
+            finished_at TEXT DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_jobs_status ON task_jobs(status, id);
+        CREATE INDEX IF NOT EXISTS idx_task_jobs_dedup ON task_jobs(dedup_key, status);
+        CREATE INDEX IF NOT EXISTS idx_shows_enabled ON shows(enabled, id);
+        """)
+
+    _apply(1, "shows columns", _v1)
+    _apply(2, "task_jobs and indexes", _v2)
 
 
 def init_db():
@@ -156,32 +269,19 @@ def init_db():
         updated_at TEXT,
         target TEXT
     );
+    CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC);
+    CREATE INDEX IF NOT EXISTS idx_logs_show ON logs(show_id, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_show_sources_sid ON show_sources(show_id);
+    CREATE INDEX IF NOT EXISTS idx_episode_map_sid ON episode_map(show_id);
     """)
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(shows)")}
-    if "interval_min" not in cols:
-        conn.execute("ALTER TABLE shows ADD COLUMN interval_min INTEGER DEFAULT 10")
-    if "tidy" not in cols:
-        conn.execute("ALTER TABLE shows ADD COLUMN tidy INTEGER DEFAULT 1")
-    if "mode" not in cols:
-        conn.execute("ALTER TABLE shows ADD COLUMN mode TEXT DEFAULT 'share'")
-    if "dest_fid" not in cols:
-        conn.execute("ALTER TABLE shows ADD COLUMN dest_fid TEXT")
-    if "auto" not in cols:
-        conn.execute("ALTER TABLE shows ADD COLUMN auto INTEGER DEFAULT 0")
-    if "search_kw" not in cols:
-        conn.execute("ALTER TABLE shows ADD COLUMN search_kw TEXT")
-    if "last_opt" not in cols:
-        conn.execute("ALTER TABLE shows ADD COLUMN last_opt TEXT")
-    if "spec" not in cols:
-        conn.execute("ALTER TABLE shows ADD COLUMN spec TEXT")
-    if "score" not in cols:
-        conn.execute("ALTER TABLE shows ADD COLUMN score INTEGER DEFAULT 0")
-    if "needs_rebuild" not in cols:
-        conn.execute("ALTER TABLE shows ADD COLUMN needs_rebuild INTEGER DEFAULT 0")
-    if "tmdb_id" not in cols:
-        conn.execute("ALTER TABLE shows ADD COLUMN tmdb_id INTEGER")
-    if "tmdb_name" not in cols:
-        conn.execute("ALTER TABLE shows ADD COLUMN tmdb_name TEXT")
+    # WAL + busy_timeout：并发任务读写时减少 database is locked
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=10000")
+    except sqlite3.Error:
+        pass
+    _migrate(conn)
     conn.commit()
     conn.close()
     folders.init_tables(DB_PATH)
@@ -202,6 +302,15 @@ def log(msg, level="INFO", show_id=None):
 
 def now():
     return datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _int_arg(name, default, low, high):
+    """把 query 参数安全地转成有界整数，避免 ?page=abc 直接 500。"""
+    try:
+        v = int(request.args.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, v))
 
 
 # ---------------------------------------------------------------- 同步核心
@@ -228,16 +337,20 @@ def _write_strm_batch(items, show_id=None, overwrite=False):
     chunk, size = [], 0
     chunks = []
     for rel, url in items:
+        dst = q(LIB_ROOT + '/' + rel)
+        tmp = q(LIB_ROOT + '/' + rel + '.chase_tmp')
+        mkdir = q(LIB_ROOT + '/' + rel.rsplit('/', 1)[0])
+        # 临时文件 + mv 原子替换，避免写入中途失败留下空/半截 strm
+        write = (f"if printf '%s\\n' {q(url)} > {tmp} && mv -f {tmp} {dst}; "
+                 f"then echo OK; else rm -f {tmp}; echo ERR; fi")
         if overwrite:
-            line = (f"mkdir -p {q(LIB_ROOT + '/' + rel.rsplit('/', 1)[0])} && "
-                    f"printf '%s\\n' {q(url)} > {q(LIB_ROOT + '/' + rel)} && echo OK")
+            line = f"mkdir -p {mkdir} && {write}"
         else:
-            line = (f"mkdir -p {q(LIB_ROOT + '/' + rel.rsplit('/', 1)[0])} && "
-                    f"if [ -e {q(LIB_ROOT + '/' + rel)} ]; then echo SKIP; "
-                    f"else printf '%s\\n' {q(url)} > {q(LIB_ROOT + '/' + rel)} && echo OK; fi")
+            line = (f"mkdir -p {mkdir} && "
+                    f"if [ -e {dst} ]; then echo SKIP; else {write}; fi")
         if len(line.encode()) > 4000:
             line = ("mkdir -p %s && printf '%%s\\n' %s > %s") % (
-                q(LIB_ROOT + '/' + rel.rsplit('/', 1)[0]), q(url), q(LIB_ROOT + '/' + rel))
+                mkdir, q(url), dst)
         if chunk and (size + len(line.encode()) > 12000 or len(chunk) >= 30):
             chunks.append(chunk)
             chunk, size = [], 0
@@ -258,7 +371,7 @@ def _write_strm_batch(items, show_id=None, overwrite=False):
 
 
 def q(text):
-    return "'" + str(text).replace("'", "'\\''") + "'"
+    return shlex.quote(str(text))
 
 
 def cleanup_stale(show_name, keep_rels, show_id=None):
@@ -308,7 +421,7 @@ def _probe_dead_sources(show, show_id):
             continue
         # 分享页探测可能因限流/网络抖动误判，再用真实遍历确认一次
         try:
-            _st, _tt, _rows = quark.share_walk(row["share_id"])
+            _st, _tt, _rows = quark.share_walk(row["share_id"], row["share_pwd"] or "")
             if _st == 0 and _rows:
                 continue
         except Exception:
@@ -341,7 +454,7 @@ def _heal_missing_seasons(show, show_id, missing, guide, tried):
         if not sid or sid in tried:
             continue
         try:
-            _st, _t, rows = quark.share_walk(sid)
+            _st, _t, rows = quark.share_walk(sid, pwd)
         except Exception:
             continue
         hit = sum(1 for x in rows if x.get("size") and any(y in x["path"] for y in years))
@@ -690,7 +803,7 @@ def _auto_replace_source(show, show_id, dead_row, tried):
         tried.add(sid)
         src = None
         try:
-            _st, _ti, out = quark.share_walk(sid)
+            _st, _ti, out = quark.share_walk(sid, pwd)
             if not any(d["path"].lower().endswith(e) for d in out for e in naming.VIDEO_EXT):
                 continue
             src = attach_source(show_id, "quark", sid, pwd,
@@ -728,13 +841,13 @@ def _auto_replace_source(show, show_id, dead_row, tried):
     return None
 
 
-def _season_coverage(name, share_id):
+def _season_coverage(name, share_id, pwd=""):
     """用 TMDB 指南评估一个分享覆盖哪些季。返回 (dist, total)。"""
     import collections as _c
     try:
         hit = metadata.search_series(name, kind="tv")
         guide = metadata.tv_guide(hit["id"]) if hit else {}
-        _st, _ti, out = quark.share_walk(share_id)
+        _st, _ti, out = quark.share_walk(share_id, pwd)
         vids = [(d["path"], d["size"]) for d in out
                 if any(d["path"].lower().endswith(e) for e in naming.VIDEO_EXT)]
         parsed = naming.parse_files(name, vids)
@@ -756,10 +869,11 @@ def discover_sources(show_id):
         return {"ok": True, "attached": [], "reason": "TMDB 未收录"}
     guide = metadata.tv_guide(hit["id"])
     seasons = sorted(k for k in guide if k != 0)
-    cur = _season_coverage(name, show.get("share_id") or "")[0] or {}
+    cur = _season_coverage(name, show.get("share_id") or "",
+                           show.get("share_pwd") or "")[0] or {}
     covered = set(k for k in seasons if cur.get(k, 0) >= 3)
     for r in _show_sources(show_id):
-        d, _n = _season_coverage(name, r["share_id"])
+        d, _n = _season_coverage(name, r["share_id"], r.get("share_pwd") or "")
         for k in seasons:
             if (d or {}).get(k, 0) >= 3:
                 covered.add(k)
@@ -773,7 +887,7 @@ def discover_sources(show_id):
         _p, sid, pwd = parse_share_url(it.get("url") or "", it.get("password") or "")
         if not sid or sid in existing or sid == show.get("share_id"):
             continue
-        d, n = _season_coverage(name, sid)
+        d, n = _season_coverage(name, sid, pwd)
         add = [k for k in missing if (d or {}).get(k, 0) >= 3]
         if add:
             attach_source(show_id, "quark", sid, pwd, f"补季 {','.join('S%d'%k for k in add)}")
@@ -1053,7 +1167,7 @@ def _cand_info(show_name, platform, share_id, pwd):
     if platform != "quark":
         return None
     try:
-        stoken, title, videos = quark.share_walk(share_id)
+        stoken, title, videos = quark.share_walk(share_id, pwd)
     except Exception:
         return None
     if not videos:
@@ -1186,7 +1300,7 @@ def optimize_loop():
                     continue
                 try:
                     if optimize_auto(show, show["id"]):
-                        threading.Thread(target=sync_show, args=(show["id"],), daemon=True).start()
+                        submit_sync(show["id"])
                 except Exception as exc:
                     log(f"选优异常: {exc}", "WARN", show["id"])
         except Exception:
@@ -1594,9 +1708,12 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                 _fix_placeholder_episode_names(show_id, emby_id, items)
             except Exception as exc:
                 log(f"集名称补全失败: {exc}", "WARN", show_id)
-            threading.Thread(target=_enrich_after,
-                         args=(emby_id, show["name"], show.get("tmdb_id")), daemon=True).start()
-            threading.Thread(target=_labels_bg, args=(show_id, emby_id), daemon=True).start()
+            _submit_job("enrich_after", {"emby_id": emby_id, "name": show["name"],
+                                         "tmdb_id": show.get("tmdb_id")},
+                        dedup_key="enrich_after:%s" % emby_id,
+                        paths=[os.path.join(LIB_ROOT, naming.sanitize(show["name"]))])
+            _submit_job("labels", {"show_id": show_id, "emby_id": emby_id},
+                        dedup_key="labels:%s:%s" % (show_id, emby_id))
         spec_score, _spec_obj, spec_label = quality.best_of([rel for rel, _s in videos])
         _repl_txt = f"，替换更清晰版本 {len(_replaced)} 集" if _replaced else ""
         _max_gb = max([_sz for _, _sz in videos], default=0) / 1024 ** 3
@@ -1609,11 +1726,17 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
         conn.commit()
         conn.close()
         log(f"{show['name']}: {msg}", "OK", show_id)
-        threading.Thread(target=_archive_bg, args=(show_id, show["name"], spec_label, spec_score, kind),
-                         daemon=True).start()
+        _submit_job("archive", {"show_id": show_id, "name": show["name"],
+                                "spec_label": spec_label, "spec_score": spec_score,
+                                "kind": kind},
+                    dedup_key="archive:%d" % show_id,
+                    paths=[os.path.join(LIB_ROOT, naming.sanitize(show["name"]))])
         if show.get("tidy"):
             # 同步后总是整理：即使本轮 0 新增，也能把历史遗留的不规范命名统一
-            threading.Thread(target=_tidy_bg, args=(show_id,), daemon=True).start()
+            if not _submit_job("tidy", {"show_id": show_id},
+                               dedup_key="tidy:%d" % show_id,
+                               paths=[os.path.join(LIB_ROOT, naming.sanitize(show["name"]))]):
+                threading.Thread(target=_tidy_bg, args=(show_id,), daemon=True).start()
         return {"ok": True, "msg": msg, "count": ep_count, "written": written}
     except Exception as exc:
         log(f"{show['name']} 同步失败: {exc}", "ERROR", show_id)
@@ -1641,10 +1764,57 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
         return {"ok": False, "msg": str(exc)}
 
 
+_sync_active = set()
+_sync_active_lock = threading.Lock()
+
+
+def _show_paths(show_id):
+    """该剧需要占用的互斥路径：媒体库目标目录 + Alist 挂载目录。"""
+    conn = None
+    try:
+        conn = get_db()
+        row = conn.execute("SELECT name, mount_path FROM shows WHERE id=?", (show_id,)).fetchone()
+        if not row:
+            return []
+        ps = []
+        if row["name"]:
+            ps.append(os.path.join(LIB_ROOT, naming.sanitize(row["name"])))
+        if row["mount_path"]:
+            ps.append(row["mount_path"])
+        return ps
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _submit_job(kind, payload, dedup_key="", paths=None, message=""):
+    tm = task_manager.get()
+    if tm is None:
+        return None
+    return tm.submit(kind, payload=payload, dedup_key=dedup_key, paths=paths, message=message)
+
+
+def submit_sync(show_id, manual=False):
+    """把一部剧的同步提交到统一任务中心；同一 show_id 自动去重。"""
+    show_id = int(show_id)
+    got = _submit_job("sync_show", {"show_id": show_id, "manual": bool(manual)},
+                      dedup_key="show:%d" % show_id, paths=_show_paths(show_id),
+                      message="同步 #%d" % show_id)
+    if got is None:  # 没有任务中心（独立脚本/测试）：保持旧行为
+        threading.Thread(target=sync_show, args=(show_id, manual), daemon=True).start()
+        return {"id": None, "dedup": False, "status": "queued"}
+    return got
+
+
 def sync_show(show_id, manual=False):
-    """单实例同步入口：全局串行 + 立即写心跳，避免失败后 30s 一次重试。"""
-    if not _show_lock.acquire(blocking=False):
-        return {"ok": False, "msg": "已有同步在跑"}
+    """单部剧同步入口：同一 show_id 互斥，不同剧可并发（路径冲突由任务中心拦截）。"""
+    key = str(show_id)
+    with _sync_active_lock:
+        if key in _sync_active:
+            return {"ok": False, "msg": "已有同步在跑"}
+        _sync_active.add(key)
     try:
         _state["running"] = True
         _state["current"] = str(show_id)
@@ -1654,54 +1824,69 @@ def sync_show(show_id, manual=False):
         conn.close()
         return _sync_show_inner(show_id, manual)
     finally:
-        _state["running"] = False
-        _state["current"] = ""
-        _show_lock.release()
+        with _sync_active_lock:
+            _sync_active.discard(key)
+            _state["running"] = bool(_sync_active)
+            if not _sync_active:
+                _state["current"] = ""
 
 
 def run_all():
-    if not _lock.acquire(blocking=False):
-        return {"ok": False, "msg": "已有同步在跑"}
-    try:
-        _state["running"] = True
-        conn = get_db()
-        rows = conn.execute("SELECT id FROM shows WHERE enabled=1").fetchall()
-        conn.close()
-        for row in rows:
-            _state["current"] = str(row["id"])
+    """批量同步：只入队，不阻塞；由任务中心按并发度与路径锁调度。"""
+    conn = get_db()
+    rows = conn.execute("SELECT id, name, mount_path FROM shows WHERE enabled=1 ORDER BY id").fetchall()
+    conn.close()
+    queued, deduped = 0, 0
+    for row in rows:
+        paths = []
+        if row["name"]:
+            paths.append(os.path.join(LIB_ROOT, naming.sanitize(row["name"])))
+        if row["mount_path"]:
+            paths.append(row["mount_path"])
+        got = _submit_job("sync_show", {"show_id": row["id"], "manual": False},
+                          dedup_key="show:%d" % row["id"], paths=paths,
+                          message="批量同步 #%d" % row["id"])
+        if got is None:
             sync_show(row["id"])
-        _state["last"] = now()
-        return {"ok": True, "count": len(rows)}
-    finally:
-        _state["running"] = False
-        _state["current"] = ""
-        _lock.release()
+            queued += 1
+        elif got.get("dedup"):
+            deduped += 1
+        else:
+            queued += 1
+    _state["last"] = now()
+    return {"ok": True, "count": len(rows), "queued": queued, "deduped": deduped}
 
 
 def scheduler_loop():
+    """定时调度器：只负责把到点的任务提交到任务中心，不再自己创建线程。"""
     while True:
         time.sleep(30)
         try:
             conn = get_db()
             rows = conn.execute("SELECT id,last_sync,interval_min FROM shows WHERE enabled=1").fetchall()
             conn.close()
-            if rows and not _state["running"]:
-                now_dt = datetime.now(CN_TZ).replace(tzinfo=None)
-                due = []
-                for r in rows:
-                    iv = int(r["interval_min"] or 10)
-                    if not r["last_sync"]:
-                        due.append(r["id"])
-                        continue
-                    try:
-                        last = datetime.strptime(r["last_sync"], "%Y-%m-%d %H:%M:%S")
-                    except ValueError:
-                        last = None
-                    if last is None or (now_dt - last) >= timedelta(minutes=iv):
-                        due.append(r["id"])
-                if due:
-                    threading.Thread(target=sync_show, args=(due[0],), daemon=True).start()
-                    time.sleep(5)
+            if not rows:
+                continue
+            now_dt = datetime.now(CN_TZ).replace(tzinfo=None)
+            due = []
+            for r in rows:
+                iv = int(r["interval_min"] or 10)
+                if not r["last_sync"]:
+                    due.append(r["id"])
+                    continue
+                try:
+                    last = datetime.strptime(r["last_sync"], "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    last = None
+                if last is None or (now_dt - last) >= timedelta(minutes=iv):
+                    due.append(r["id"])
+            for sid in due:
+                got = _submit_job("sync_show", {"show_id": sid, "manual": False},
+                                  dedup_key="show:%d" % sid, paths=_show_paths(sid),
+                                  message="定时同步 #%d" % sid)
+                if got is None and not _state["running"]:
+                    submit_sync(sid)
+                    break
         except Exception:
             time.sleep(30)
 
@@ -1709,7 +1894,9 @@ def scheduler_loop():
 # ---------------------------------------------------------------- 路由
 @app.route("/")
 def index():
-    return render_template("index.html")
+    # 现有 classic 主题模板原样保留，只按配置决定渲染哪一套
+    return render_template(THEMES[_theme()], theme=_theme(),
+                           theme_labels=THEME_LABELS, themes=THEMES)
 
 
 @app.route("/api/shows", methods=["GET"])
@@ -1749,7 +1936,7 @@ def api_add():
         conn.commit()
         conn.close()
         log(f"新增自动订阅「{name}」（按名称搜索网盘资源）", "INFO", sid)
-        threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+        submit_sync(sid)
         return jsonify({"ok": True, "id": sid})
     platform, share_id, pwd2 = parse_share_url(url, pwd)
     if not share_id:
@@ -1770,7 +1957,7 @@ def api_add():
     conn.commit()
     conn.close()
     log(f"新增追剧「{name}」({platform}) {url}", "INFO", sid)
-    threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+    submit_sync(sid)
     return jsonify({"ok": True, "id": sid})
 
 
@@ -1793,7 +1980,7 @@ def api_interval(sid):
 
 @app.route("/api/shows/<int:sid>/sync", methods=["POST"])
 def api_sync_one(sid):
-    threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+    submit_sync(sid)
     return jsonify({"ok": True})
 
 
@@ -1878,7 +2065,7 @@ def api_bind(sid):
     log(f"手动绑定：{platform} {share_id}，TMDB「{tmdb.get('name') or (tid or '-')}」", "OK", sid)
     if defer:
         return jsonify({"ok": True, "msg": "已保存，请设置集数映射"})
-    threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+    submit_sync(sid)
     return jsonify({"ok": True, "msg": "已绑定，正在生成 strm 并同步到 Emby"})
 
 
@@ -1972,7 +2159,7 @@ def api_bind_episodes_save(sid):
     conn.commit()
     conn.close()
     log(f"手动集数绑定：保存 {len(clean)} 条映射，开始重新同步", "OK", sid)
-    threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+    submit_sync(sid)
     return jsonify({"ok": True, "msg": "已保存 %d 条映射，正在同步到 Emby" % len(clean)})
 
 
@@ -2085,7 +2272,7 @@ def api_renew(sid):
                 resolve_auto(show, sid)
     except Exception as exc:
         return jsonify({"ok": False, "msg": str(exc)}), 400
-    threading.Thread(target=sync_show, args=(sid,), daemon=True).start()
+    submit_sync(sid)
     return jsonify({"ok": True, "platform": show["platform"], "share_id": show["share_id"]})
 
 
@@ -2110,7 +2297,8 @@ def api_tidy(sid):
     if not row:
         return jsonify({"ok": False, "error": "不存在"}), 404
     log("开始整理每集名称（TMDB + 目录结构）…", "INFO", sid)
-    threading.Thread(target=_tidy_bg, args=(sid,), daemon=True).start()
+    if not _submit_job("tidy", {"show_id": sid}, dedup_key="tidy:%d" % sid):
+        threading.Thread(target=_tidy_bg, args=(sid,), daemon=True).start()
     return jsonify({"ok": True})
 
 
@@ -2157,7 +2345,14 @@ def api_edit(sid):
     conn = get_db()
     show = dict(conn.execute("SELECT * FROM shows WHERE id=?", (sid,)).fetchone())
     conn.close()
-    threading.Thread(target=_edit_apply, args=(sid, show, url, pwd, auto_on, old_name), daemon=True).start()
+    got = _submit_job("edit_apply", {"sid": sid, "show": show, "url": url or "",
+                                     "pwd": pwd or "", "auto_on": bool(auto_on),
+                                     "old_name": old_name or ""},
+                      dedup_key="edit:%d" % sid,
+                      paths=[os.path.join(LIB_ROOT, naming.sanitize(show["name"]))])
+    if got is None:
+        threading.Thread(target=_edit_apply, args=(sid, show, url, pwd, auto_on, old_name),
+                         daemon=True).start()
     return jsonify({"ok": True, "auto": auto_on})
 
 
@@ -2259,7 +2454,7 @@ def _edit_apply(sid, show, url, pwd, auto_on, old_name=None):
             log(f"编辑：已切换分享 {s_}", "INFO", sid)
         elif auto_on and not show.get("share_id"):
             resolve_auto(show, sid)
-        sync_show(sid)
+        submit_sync(sid)
     except Exception as exc:
         log(f"编辑后同步失败: {exc}", "WARN", sid)
 
@@ -2276,8 +2471,12 @@ def api_toggle(sid):
 
 @app.route("/api/sync", methods=["POST"])
 def api_sync_all():
-    threading.Thread(target=run_all, daemon=True).start()
-    return jsonify({"ok": True})
+    # 只入队，立即返回；实际并发由任务中心按 SYNC_MAX_WORKERS 控制
+    got = run_all() if task_manager.get() is not None else None
+    if got is None:
+        threading.Thread(target=run_all, daemon=True).start()
+        return jsonify({"ok": True})
+    return jsonify({"ok": True, **got})
 
 
 @app.route("/api/settings", methods=["GET"])
@@ -2289,11 +2488,19 @@ def api_settings_get():
 def api_settings_save():
     body = request.get_json(silent=True) or {}
     values = body.get("values") or {}
+    before = (settings.get("UI_THEME") or "classic").strip().lower()
     ok, msg = settings.save(values)
     if not ok:
         return jsonify({"ok": False, "msg": msg}), 400
     _reload_runtime()
-    return jsonify({"ok": True})
+    try:
+        tm = task_manager.get()
+        if tm is not None:
+            tm.set_max_workers(settings.get_int("SYNC_MAX_WORKERS") or 2)
+    except Exception:
+        pass
+    after = (settings.get("UI_THEME") or "classic").strip().lower()
+    return jsonify({"ok": True, "reload": before != after})
 
 
 @app.route("/api/settings/test", methods=["POST"])
@@ -2348,10 +2555,52 @@ def api_status():
         _srcs = _core._pansou_sources()
     except Exception:
         _srcs = []
+    cfg = settings.resolved()
+    job_counts = {}
+    recent_jobs = []
+    try:
+        tm = task_manager.get()
+        if tm is not None:
+            job_counts = tm.counts()
+            recent_jobs = tm.list(limit=8)
+    except Exception:
+        pass
     return jsonify({"total": total, "enabled": enabled, "state": _state,
                     "time": now(), "pansou_sources": len(_srcs),
-                    "chase_enabled": settings.resolved().get("CHASE_ENABLED", "1"),
-                    "write_mode": settings.resolved().get("WRITE_MODE", "")})
+                    "chase_enabled": cfg.get("CHASE_ENABLED", "1"),
+                    "write_mode": cfg.get("WRITE_MODE", ""),
+                    "theme": cfg.get("UI_THEME", "classic"),
+                    "max_workers": task_manager.clamp_workers(
+                        cfg.get("SYNC_MAX_WORKERS") or 2),
+                    "jobs": job_counts, "recent_jobs": recent_jobs})
+
+
+@app.route("/api/jobs")
+def api_jobs():
+    tm = task_manager.get()
+    if tm is None:
+        return jsonify({"ok": True, "jobs": [], "counts": {}, "enabled": False})
+    try:
+        limit = int(request.args.get("limit") or 50)
+    except (TypeError, ValueError):
+        limit = 50
+    status = (request.args.get("status") or "").strip().lower() or None
+    if status and status not in task_manager.STATUSES:
+        return jsonify({"ok": False, "msg": "未知任务状态"}), 400
+    return jsonify({"ok": True, "jobs": tm.list(limit=limit, status=status),
+                    "counts": tm.counts(), "enabled": True,
+                    "max_workers": tm._target_workers})
+
+
+@app.route("/api/jobs/<int:jid>")
+def api_job_detail(jid):
+    tm = task_manager.get()
+    if tm is None:
+        return jsonify({"ok": False, "msg": "任务中心未启用"}), 404
+    job = tm.get(jid)
+    if not job:
+        return jsonify({"ok": False, "msg": "任务不存在"}), 404
+    return jsonify({"ok": True, "job": job})
 
 
 
@@ -2403,27 +2652,29 @@ def api_folders():
 
 @app.route("/api/folders/<int:fid>/sync", methods=["POST"])
 def api_folder_sync(fid):
-    if folders._state["running"]:
-        return jsonify({"ok": False, "msg": "已有影视同步在跑"}), 409
-    threading.Thread(target=folders.run_folder, args=(DB_PATH, fid), daemon=True).start()
-    return jsonify({"ok": True})
+    got = folders.submit_folder(DB_PATH, fid)
+    if got is None:  # 任务中心未启动（独立/测试）：保持旧行为
+        if folders._state["running"]:
+            return jsonify({"ok": False, "msg": "已有影视同步在跑"}), 409
+        threading.Thread(target=folders.run_folder, args=(DB_PATH, fid), daemon=True).start()
+        return jsonify({"ok": True})
+    return jsonify({"ok": True, "job": got})
 
 
 @app.route("/api/folders/sync", methods=["POST"])
 def api_folders_sync():
-    if folders._state["running"]:
-        return jsonify({"ok": False, "msg": "已有影视同步在跑"}), 409
-
-    def runner():
-        conn = get_db()
-        ids = [r["id"] for r in conn.execute(
-            "SELECT id FROM folders WHERE enabled=1 ORDER BY id").fetchall()]
-        conn.close()
-        for fid in ids:
+    conn = get_db()
+    ids = [r["id"] for r in conn.execute(
+        "SELECT id FROM folders WHERE enabled=1 ORDER BY id").fetchall()]
+    conn.close()
+    results = []
+    for fid in ids:
+        got = folders.submit_folder(DB_PATH, fid)
+        if got is None:
             folders.run_folder(DB_PATH, fid)
-
-    threading.Thread(target=runner, daemon=True).start()
-    return jsonify({"ok": True})
+        else:
+            results.append(got)
+    return jsonify({"ok": True, "count": len(ids), "jobs": results})
 
 
 @app.route("/api/folders/<int:fid>/toggle", methods=["POST"])
@@ -2548,7 +2799,7 @@ def api_folder_interval(fid):
 
 @app.route("/api/folders/logs", methods=["GET"])
 def api_folder_logs():
-    limit = min(int(request.args.get("limit", 50)), 200)
+    limit = _int_arg("limit", 50, 1, 200)
     conn = get_db()
     rows = [dict(r) for r in conn.execute(
         "SELECT * FROM folder_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
@@ -2568,8 +2819,8 @@ def pending_page():
 
 @app.route("/api/pending")
 def api_pending():
-    page = max(1, int(request.args.get("page", 1)))
-    size = min(100, max(5, int(request.args.get("size", 30))))
+    page = _int_arg("page", 1, 1, 100000)
+    size = _int_arg("size", 30, 5, 100)
     conn = get_db()
     try:
         data = folders.pending_rows(conn, page, size)
@@ -2602,10 +2853,16 @@ def health():
 
 def _notify(text):
     """体检通知：企业微信机器人 / Server酱 / 通用 JSON。"""
-    url = (settings.resolved("advanced", "notify_url") or "").strip()
-    if not url:
-        return
     try:
+        # 修：原来写成 settings.resolved("advanced", "notify_url")，
+        # 但 resolved() 不接受任何参数，必然抛 TypeError 让体检流程末尾崩溃。
+        url = (settings.get("NOTIFY_URL") or "").strip()
+        if not url:
+            return
+        p = urllib.parse.urlsplit(url)
+        if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
+            log("体检通知地址不合法，已跳过", "WARN")
+            return
         if "sctapi.ftqq.com" in url or "serverchan" in url:
             payload = {"title": "追剧助手体检", "desp": text}
         elif "qyapi.weixin.qq.com" in url:
@@ -2614,7 +2871,7 @@ def _notify(text):
             payload = {"text": "追剧助手体检\n" + text}
         req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=10).read()
+        urllib.request.urlopen(req, timeout=10).read(65536)
     except Exception as exc:
         log(f"体检通知发送失败: {str(exc)[:120]}", "WARN")
 
@@ -2733,6 +2990,12 @@ def bootstrap():
         _reload_runtime()
     except Exception as exc:
         log(f"设置初始化失败（继续用默认/环境变量）: {exc}", "WARN")
+    try:
+        bpath = backup_db()
+        if bpath:
+            log(f"数据库已备份: {os.path.basename(bpath)}", "INFO")
+    except Exception as exc:
+        log(f"数据库备份失败（继续启动）: {exc}", "WARN")
     init_db()
     try:
         conn = get_db()
@@ -2742,8 +3005,38 @@ def bootstrap():
         conn.close()
     except Exception:
         pass
+    # 统一任务中心：固定 worker + 持久化队列 + show/路径去重
     try:
-        exec_script(f"mkdir -p {q(LIB_ROOT)}", timeout=60)
+        tm = task_manager.init(DB_PATH,
+                               max_workers=settings.get_int("SYNC_MAX_WORKERS") or 2,
+                               logger=log)
+        tm.register("sync_show", lambda p, j: sync_show(p.get("show_id"),
+                                                       bool(p.get("manual"))))
+        tm.register("tidy", lambda p, j: _tidy_bg(int(p.get("show_id"))))
+        tm.register("archive", lambda p, j: _archive_bg(
+            p.get("show_id"), p.get("name"), p.get("spec_label") or "",
+            p.get("spec_score") or 0, p.get("kind") or "tv"))
+        tm.register("edit_apply", lambda p, j: _edit_apply(
+            p.get("sid"), p.get("show") or {}, p.get("url") or "", p.get("pwd") or "",
+            bool(p.get("auto_on")), p.get("old_name") or None))
+        tm.register("enrich_after", lambda p, j: _enrich_after(
+            p.get("emby_id"), p.get("name") or "", p.get("tmdb_id")))
+        tm.register("labels", lambda p, j: _labels_bg(p.get("show_id"), p.get("emby_id")))
+        tm.register("health_check", lambda p, j: _health_check())
+        folders.register_tasks(tm)
+        tm.start()
+        log("任务中心就绪，并发上限 %d" % task_manager.clamp_workers(
+            settings.get_int("SYNC_MAX_WORKERS") or 2), "INFO")
+    except Exception as exc:
+        log(f"任务中心启动失败（退回旧的后台线程方式）: {exc}", "WARN")
+    try:
+        import core as _core
+        _root = getattr(_core, "LIB_ROOT", LIB_ROOT)
+        # 修：local 模式原来也走 docker exec，没挂 socket 时必然失败刷 WARN
+        if getattr(_core, "WRITE_MODE", "local") == "local":
+            os.makedirs(_root, exist_ok=True)
+        else:
+            exec_script(f"mkdir -p {q(_root)}", timeout=60)
     except Exception as exc:
         log(f"创建目录失败: {exc}", "WARN")
     try:
@@ -2767,6 +3060,11 @@ def bootstrap():
 @app.post("/api/health/check")
 def api_health_check():
     if not _state.get("health_running"):
+        got = _submit_job("health_check", {}, dedup_key="health_check")
+        if got is not None:
+            if got.get("dedup"):
+                return jsonify({"ok": False, "msg": "体检正在进行中"}), 409
+            return jsonify({"ok": True, "running": True, "job": got})
         _state["health_running"] = True
 
         def _run():
@@ -2786,7 +3084,29 @@ def api_health_last():
     return jsonify({"ok": True, "report": dict(row) if row else None})
 
 
+@app.post("/api/theme")
+def api_theme():
+    """切换界面主题（写入 settings 表，刷新页面后生效）。"""
+    body = request.get_json(silent=True) or {}
+    t = str(body.get("theme") or "").strip().lower()
+    if t not in THEMES:
+        return jsonify({"ok": False, "msg": "未知主题"}), 400
+    settings.save({"UI_THEME": t})
+    return jsonify({"ok": True, "theme": t})
+
+
+# ---------------------------------------------------------------- 启动
+# 模块级初始化：兼容 gunicorn / waitress 等 WSGI 启动（不会执行 bootstrap）
+try:
+    settings.init(DB_PATH)
+    _reload_runtime()
+except Exception as exc:
+    print(f"[warn] 运行时配置初始化失败: {exc}", flush=True)
+auth.init_app(app)
+
+
 if __name__ == "__main__":
     bootstrap()
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5152")),
+    app.run(host=os.environ.get("HOST", "0.0.0.0"),
+            port=int(os.environ.get("PORT", "5152")),
             debug=False, threaded=True)

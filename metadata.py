@@ -6,8 +6,10 @@
 import json
 import os
 import re
-import urllib.parse
+import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
 TMDB_KEY = os.environ.get("TMDB_API_KEY", "")
@@ -34,8 +36,9 @@ def _get(url, timeout=25, tries=3):
     for i in range(tries):
         req = urllib.request.Request(url, headers={"User-Agent": "chase-drama/1.0"})
         try:
-            with _op().open(req, timeout=timeout) as r:
-                return json.load(r)
+            with _tmdb_sem:
+                with _op().open(req, timeout=timeout) as r:
+                    return json.load(r)
         except Exception as exc:
             last = exc
             if i + 1 < tries:
@@ -61,7 +64,7 @@ def image_bytes(path, size="w780", tries=3):
         req = urllib.request.Request(url, headers={"User-Agent": "chase-drama/1.0"})
         try:
             with _op().open(req, timeout=40) as r:
-                return r.read()
+                return r.read(8 * 1024 * 1024)
         except Exception as exc:
             last = exc
             if i + 1 < tries:
@@ -124,8 +127,64 @@ def search_candidates(name):
     return out
 
 
+# ---- TMDB 查询缓存（进程内 TTL）----
+# 同步时 stage.nfo_files 会反复用同一剧名/季号查 TMDB；缓存命中即可省掉外部请求。
+# 失败（异常）不写缓存，保证临时故障后下次同步仍能重试。
+_lookup_cache = {}
+_lookup_lock = threading.Lock()
+_inflight = {}                      # key -> Event：同一查询只允许一个线程真正请求 TMDB
+LOOKUP_TTL = 6 * 3600
+# 独立并发上限：最多 4 个 TMDB 请求同时进行，避免多任务并发时把 TMDB 打限流
+_tmdb_sem = threading.BoundedSemaphore(4)
+
+
+def _cached(key, producer, ttl=LOOKUP_TTL):
+    """带 single-flight 的 TTL 缓存：同 key 并发查询只执行一次 producer。"""
+    while True:
+        with _lookup_lock:
+            hit = _lookup_cache.get(key)
+            if hit and time.time() - hit[0] < ttl:
+                return hit[1]
+            ev = _inflight.get(key)
+            if ev is None:
+                ev = threading.Event()
+                _inflight[key] = ev
+                owner = True
+            else:
+                owner = False
+        if owner:
+            try:
+                out = producer()
+            except BaseException:
+                with _lookup_lock:
+                    _inflight.pop(key, None)
+                ev.set()
+                raise
+            with _lookup_lock:
+                _lookup_cache[key] = (time.time(), out)
+                _inflight.pop(key, None)
+            ev.set()
+            return out
+        # 其他线程正在查同一个 key：等它完成；失败/超时则重新竞争
+        ev.wait(timeout=30)
+        with _lookup_lock:
+            hit = _lookup_cache.get(key)
+            if hit and time.time() - hit[0] < ttl:
+                return hit[1]
+
+
+def clear_lookup_cache():
+    with _lookup_lock:
+        _lookup_cache.clear()
+
+
 def search_series(name, year=None, kind="tv"):
-    """返回最匹配的 TMDB 条目 dict 或 None。"""
+    """返回最匹配的 TMDB 条目 dict 或 None（6 小时进程内缓存）。"""
+    return _cached(("search", kind, name, year),
+                   lambda: _search_series_uncached(name, year, kind))
+
+
+def _search_series_uncached(name, year=None, kind="tv"):
     for query in search_candidates(name):
         hit = _search_one(query, year, kind)
         if hit:
@@ -199,7 +258,11 @@ def tv_full(tv_id):
 
 
 def season_full(tv_id, season):
-    return tmdb(f"/tv/{tv_id}/season/{int(season)}")
+    try:
+        key = ("season", int(tv_id), int(season))
+    except (TypeError, ValueError):
+        return {}
+    return _cached(key, lambda: tmdb(f"/tv/{int(tv_id)}/season/{int(season)}"))
 
 
 def poster_and_fanart(d):
@@ -212,8 +275,17 @@ def poster_and_fanart(d):
 class EmbyMeta:
     """直接通过 Emby REST API 写元数据/图片（不依赖插件）。"""
 
-    def __init__(self, base="http://localhost:6908", token=None, uid=None):
-        self.base = base.rstrip("/")
+    def __init__(self, base=None, token=None, uid=None):
+        # 修：原来硬编码 localhost:6908 且所有调用点都不传 base，
+        # 导致设置页的 EMBY_URL 对元数据补全完全无效。
+        if base is None or token is None:
+            try:
+                import settings
+                base = base or (settings.get("EMBY_URL") or "").rstrip("/")
+                token = token or (settings.get("EMBY_API_KEY") or "").strip() or None
+            except Exception:
+                pass
+        self.base = (base or "http://127.0.0.1:8096").rstrip("/")
         self.token = token
         self.uid = uid
 
@@ -355,7 +427,10 @@ def enrich_series(em, series_id, name, year=None, seasons=None, with_episodes=Tr
     tv = tv_full(hit["id"])
     poster, fanart = poster_and_fanart(tv)
     ok = apply_series_metadata(em, series_id, tv, poster, fanart)
-    seasons = seasons or [(s.get("season_number") for s in (tv.get("seasons") or []))]
+    # 修：原来写成 [(生成器表达式)]，得到只含 generator 的列表，
+    # 随后 int(s) 必然抛 TypeError（且此函数当前无调用点）。
+    seasons = seasons or [s.get("season_number") for s in (tv.get("seasons") or [])
+                          if s.get("season_number")]
     n_eps = 0
     if with_episodes:
         for s in seasons:
@@ -386,17 +461,27 @@ def movie_full(mid):
 
 # ---- 剧集指南（TMDB 季/集），用于把网盘文件按 TMDB 集数对齐 ----
 _guide_cache = {}
+_guide_lock = threading.Lock()
 
 
 def tv_guide(tv_id, ttl=86400):
-    """{season_number: [(ep, name, air_date), ...]}，进程内缓存。"""
-    import time as _t
+    """{season_number: [(ep, name, air_date), ...]}，进程内缓存（线程安全）。"""
+    try:
+        tv_id = int(tv_id)  # 强校验：防止把任意字符串拼进 /tmp 缓存路径
+    except (TypeError, ValueError):
+        return {}
     if not tv_id:
         return {}
+    with _guide_lock:
+        return _tv_guide_uncached(tv_id, ttl)
+
+
+def _tv_guide_uncached(tv_id, ttl):
+    import time as _t
     hit = _guide_cache.get(tv_id)
     if hit and _t.time() - hit[0] < ttl:
         return hit[1]
-    _cf = "/tmp/.tv_guide_%s.json" % tv_id
+    _cf = "/tmp/.tv_guide_%d.json" % tv_id
     try:
         import json as _j
         with open(_cf) as f:

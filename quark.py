@@ -3,6 +3,9 @@
 
 流程：匿名拿 stoken -> 递归列出分享内容 -> 在自己网盘建目录 -> 转存视频文件 -> 返回目录 fid，
 之后用 Alist 的 Quark（自有网盘）驱动挂载即可正常列目录/播放。
+
+注意：所有需要打开分享的入口都必须透传 passcode（提取码），否则带码分享
+「新增时能探测成功、真正同步时却打不开」。
 """
 import json
 import time
@@ -56,9 +59,9 @@ def share_list(pwd_id, stoken, pdir_fid="0", page=1, size=100):
     return rows, total
 
 
-def share_walk(pwd_id):
-    """递归列出分享里的视频文件（跳过纯享/花絮等目录）。返回 [{name, size, fid, token, path}]。"""
-    stoken, title, root = share_open(pwd_id)
+def share_walk(pwd_id, passcode=""):
+    """递归列出分享里的视频文件（跳过纯享/花絮等目录）。返回 (stoken, title, files)。"""
+    stoken, title, root = share_open(pwd_id, passcode)
     out = []
     stack = [(root, "")]
     guard = 0
@@ -110,7 +113,9 @@ def list_files(cookie, fid, size=200):
         d = r.get("data") or {}
         items = d.get("list") or []
         out.extend(items)
-        if page * size >= int(d.get("total") or 0) or not items:
+        # 不同版本接口把总数放在 data.total 或 data.metadata._total
+        total = int(d.get("total") or (d.get("metadata") or {}).get("_total") or 0)
+        if not items or page * size >= total:
             break
         page += 1
     return out
@@ -180,12 +185,14 @@ def save_files(cookie, pwd_id, stoken, files, to_fid, src_pdir_fid="0"):
     return n
 
 
-def transfer_share(cookie, pwd_id, dest_name, parent_fid="0", on_log=None, dest_fid=None):
+def transfer_share(cookie, pwd_id, dest_name, parent_fid="0", on_log=None,
+                   dest_fid=None, passcode=""):
     """完整流程：列出分享 -> 建目录（或复用 dest_fid）-> 转存视频（已转存过的跳过）。
 
     返回 (dest_fid, files, title)。dest_fid 传入即做增量转存。
+    passcode 必须与新增时填写的提取码一致，否则带码分享列目录会失败。
     """
-    stoken, title, files = share_walk(pwd_id)
+    stoken, title, files = share_walk(pwd_id, passcode)
     if not files:
         raise RuntimeError("分享里没有找到视频文件")
     if not dest_fid:
@@ -225,14 +232,11 @@ def probe_share(pwd_id, passcode=""):
         return False, "", 0, f"分享打不开：{msg}"
     try:
         items, total = share_list(pwd_id, stoken, root)
-        if total == 0 and root and root != "0":
-            # 单顶层文件夹的分享，根列表为空、真实内容在 first_fid 里
-            items2, total2 = share_list(pwd_id, stoken, root)
-            total = max(total, total2)
         if total == 0:
-            # 有些分享根节点返回空，再按 first_fid 打开一次
+            # 有些分享根节点返回空，重新打开一次按 first_fid 再列
+            # （修：原来用完全相同的参数重复调用，是无效死代码）
             try:
-                stoken2, title2, root2 = share_open(pwd_id, passcode)
+                stoken2, _title2, root2 = share_open(pwd_id, passcode)
                 if root2 and root2 != "0":
                     _i, t2 = share_list(pwd_id, stoken2, root2)
                     total = max(total, t2)

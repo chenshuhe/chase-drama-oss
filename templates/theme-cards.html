@@ -1,0 +1,600 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>追剧助手 · 卡片流</title>
+<style>
+:root{
+  --violet:#6d5efc; --violet2:#a855f7; --pink:#ff6b8b; --cyan:#31c9d6;
+  --ink:#1c1b2e; --ink2:#5a5872; --mute:#9794ad;
+  --bg:#f3f2fb; --card:#ffffff; --line:#ecebf5;
+  --ok:#12b886; --bad:#f0506e; --off:#a9a6bd;
+  --r:24px; --r-sm:14px;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.6 var(--sans);padding-bottom:calc(96px + env(safe-area-inset-bottom))}
+a{color:var(--violet);text-decoration:none}
+button,input,select,textarea{font-family:inherit;font-size:inherit;color:inherit}
+button{cursor:pointer;border:0}
+
+/* ---------- 移动优先的窄列画布 + 顶部大色块 ---------- */
+.app{max-width:520px;margin:0 auto;position:relative;min-height:100vh}
+.hero{
+  background:linear-gradient(145deg,var(--violet) 0%,var(--violet2) 52%,var(--pink) 100%);
+  color:#fff;padding:30px 22px 62px;border-radius:0 0 36px 36px;position:relative;overflow:hidden;
+}
+.hero::after{content:"";position:absolute;width:230px;height:230px;border-radius:50%;
+  background:rgba(255,255,255,.12);right:-70px;top:-90px}
+.hero::before{content:"";position:absolute;width:150px;height:150px;border-radius:50%;
+  background:rgba(255,255,255,.09);left:-60px;bottom:-60px}
+.hero-top{display:flex;justify-content:space-between;align-items:center;position:relative;z-index:1}
+.hero-top .brand{font-size:17px;font-weight:700;letter-spacing:.02em}
+.hero-top .brand small{display:block;font:10px/1.5 var(--sans);letter-spacing:.22em;opacity:.8;font-weight:500}
+.hero-top .round{width:38px;height:38px;border-radius:50%;background:rgba(255,255,255,.2);
+  display:grid;place-items:center;font-size:12px;font-weight:700;letter-spacing:.04em}
+.hero h1{font-size:34px;line-height:1.2;margin:26px 0 6px;font-weight:800;position:relative;z-index:1}
+.hero .sub{font-size:13px;opacity:.9;position:relative;z-index:1}
+.hero .big{display:flex;align-items:flex-end;gap:12px;margin-top:22px;position:relative;z-index:1}
+.hero .big b{font-size:44px;line-height:1;font-weight:800;letter-spacing:-.02em}
+.hero .big span{font-size:12px;opacity:.85;padding-bottom:6px}
+.hero .rail{height:6px;background:rgba(255,255,255,.24);border-radius:6px;margin-top:18px;overflow:hidden;position:relative;z-index:1}
+.hero .rail i{display:block;height:100%;background:#fff;border-radius:6px;transition:width .5s}
+
+/* ---------- 内容：上移覆盖在色块上 ---------- */
+.content{padding:0 16px;margin-top:-42px;position:relative;z-index:2}
+.pane{display:none}.pane.on{display:block;animation:fade .28s ease}
+@keyframes fade{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+
+.card{background:var(--card);border-radius:var(--r);padding:20px;margin-bottom:16px;
+  box-shadow:0 8px 30px rgba(58,45,120,.08)}
+.card.tight{padding:16px}
+.sec-title{display:flex;align-items:center;justify-content:space-between;margin:22px 4px 14px}
+.sec-title h2{font-size:19px;margin:0;font-weight:800;letter-spacing:.01em}
+.sec-title .cnt{font-size:12px;color:var(--mute);font-weight:600}
+.sec-title .mini{font-size:12px;color:var(--violet);font-weight:700}
+
+/* ---------- 剧集卡片：大色块封面 + 胶囊标签 ---------- */
+.show{background:var(--card);border-radius:var(--r);margin-bottom:16px;overflow:hidden;
+  box-shadow:0 8px 30px rgba(58,45,120,.08)}
+.show-cover{height:104px;display:flex;align-items:flex-start;justify-content:space-between;
+  padding:16px 18px;color:#fff;position:relative}
+.show-cover .initial{font-size:46px;font-weight:800;line-height:1;opacity:.92}
+.show-cover .badge{background:rgba(255,255,255,.24);border-radius:20px;padding:5px 11px;
+  font-size:11px;font-weight:700;backdrop-filter:blur(4px)}
+.show-body{padding:16px 18px 18px}
+.show-body h3{margin:0 0 6px;font-size:19px;font-weight:800;line-height:1.35}
+.chips{display:flex;gap:7px;flex-wrap:wrap;margin-bottom:12px}
+.chip{font-size:11px;font-weight:700;padding:4px 10px;border-radius:20px;background:#f1effc;color:var(--violet)}
+.chip.gray{background:#f3f2f8;color:var(--mute)}
+.chip.auto{background:#fff0f4;color:var(--pink)}
+.chip.ok{background:#e6f9f1;color:var(--ok)}
+.chip.bad{background:#ffedf0;color:var(--bad)}
+.chip.off{background:#f2f1f7;color:var(--off)}
+.show-meta{font-size:12px;color:var(--mute);line-height:1.8;word-break:break-all}
+.progress{height:7px;background:#f0eef9;border-radius:8px;overflow:hidden;margin:14px 0 6px}
+.progress i{display:block;height:100%;border-radius:8px;background:linear-gradient(90deg,var(--violet),var(--pink));transition:width .5s}
+.progress-label{display:flex;justify-content:space-between;font-size:11px;color:var(--mute);font-weight:600}
+.progress-label b{color:var(--violet);font-size:13px}
+.acts{display:flex;gap:8px;margin-top:15px}
+.acts button{flex:1;border-radius:var(--r-sm);padding:10px 6px;font-size:13px;font-weight:700;transition:.16s}
+.b-solid{background:var(--violet);color:#fff}
+.b-solid:active{transform:scale(.96)}
+.b-soft{background:#f2f0fd;color:var(--violet)}
+.b-gray{background:#f5f4fa;color:var(--ink2)}
+.b-danger{background:#fff0f3;color:var(--bad)}
+.more{display:flex;gap:8px;margin-top:8px}
+.more button{flex:1;background:transparent;color:var(--mute);font-size:12px;font-weight:600;padding:6px}
+
+/* ---------- 按钮 / 表单 ---------- */
+.btn{border-radius:var(--r-sm);padding:11px 16px;font-size:14px;font-weight:700;background:#f2f0fd;color:var(--violet)}
+.btn.primary{background:linear-gradient(100deg,var(--violet),var(--violet2));color:#fff;
+  box-shadow:0 8px 20px rgba(109,94,252,.28)}
+.btn.plain{background:#f5f4fa;color:var(--ink2)}
+.btn.danger{background:#fff0f3;color:var(--bad)}
+.btn.sm{padding:8px 12px;font-size:12px}
+.btn:active{transform:scale(.97)}
+.btn:disabled{opacity:.5}
+.field{margin-bottom:14px}
+.field label{display:block;font-size:11px;font-weight:700;color:var(--mute);letter-spacing:.06em;margin-bottom:7px}
+.field input,.field select,.field textarea{width:100%;border:1.5px solid var(--line);background:#fbfaff;
+  border-radius:var(--r-sm);padding:11px 13px;outline:none;font-size:15px;transition:.16s}
+.field input:focus,.field select:focus,.field textarea:focus{border-color:var(--violet);background:#fff}
+.field textarea{resize:vertical;min-height:80px}
+.field input[type=checkbox]{width:auto}
+.checkline{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--ink2);margin:2px 0 14px}
+.checkline input{width:18px;height:18px;accent-color:var(--violet)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+
+/* ---------- 统计小卡 ---------- */
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:6px}
+.stat{background:var(--card);border-radius:var(--r-sm);padding:14px 12px;text-align:center;
+  box-shadow:0 6px 20px rgba(58,45,120,.06)}
+.stat b{display:block;font-size:24px;font-weight:800;line-height:1.2}
+.stat span{font-size:11px;color:var(--mute);font-weight:600}
+.stat:nth-child(1) b{color:var(--violet)} .stat:nth-child(2) b{color:var(--pink)} .stat:nth-child(3) b{color:var(--cyan)}
+
+/* ---------- 通用列表卡 ---------- */
+.row-card{background:var(--card);border-radius:var(--r);padding:16px 18px;margin-bottom:12px;
+  box-shadow:0 6px 22px rgba(58,45,120,.07)}
+.row-card h3{margin:0 0 5px;font-size:16px;font-weight:800}
+.row-card .sub{font-size:12px;color:var(--mute);word-break:break-all}
+.row-card .acts{margin-top:12px}
+.res-head{display:flex;align-items:center;gap:8px;margin:20px 4px 12px}
+.res-head h2{font-size:18px;margin:0;font-weight:800}
+.res-head span{background:#e9e6ff;color:var(--violet);font-size:11px;font-weight:700;padding:3px 9px;border-radius:20px}
+.logline{display:flex;gap:10px;padding:11px 0;border-bottom:1px solid var(--line);font-size:12.5px}
+.logline:last-child{border-bottom:0}
+.logline time{color:var(--mute);font-size:11px;white-space:nowrap;min-width:62px}
+.logline p{margin:0;color:var(--ink2);flex:1}
+.logline .lvl{font-size:10px;font-weight:800;color:var(--mute);min-width:42px}
+.logline .lvl.WARN,.logline .lvl.ERROR{color:var(--bad)}
+.empty{text-align:center;padding:40px 16px;color:var(--mute);font-size:13px}
+.empty b{display:block;font-size:16px;color:var(--ink2);margin-bottom:6px}
+
+/* ---------- 设置分组：大色块标题 + 折叠 ---------- */
+.group{background:var(--card);border-radius:var(--r);margin-bottom:14px;overflow:hidden;
+  box-shadow:0 6px 22px rgba(58,45,120,.07)}
+.group-head{padding:18px;background:linear-gradient(100deg,#f4f1ff,#fff0f6);display:flex;
+  justify-content:space-between;align-items:flex-start;gap:10px}
+.group-head h3{margin:0 0 4px;font-size:16px;font-weight:800}
+.group-head p{margin:0;font-size:11.5px;color:var(--ink2);line-height:1.6}
+.group-body{padding:6px 18px 16px}
+.sfield{padding:12px 0;border-bottom:1px solid var(--line)}
+.sfield:last-child{border-bottom:0}
+.sflabel{font-size:13px;font-weight:700;margin-bottom:7px;display:block}
+.sfhint{font-size:11px;color:var(--mute);margin-top:5px;line-height:1.6}
+.list-row{display:flex;gap:8px;margin-bottom:8px}
+.list-row input{flex:1;border:1.5px solid var(--line);background:#fbfaff;border-radius:10px;padding:9px 11px;font-size:14px}
+.list-del{background:#fff0f3;color:var(--bad);border-radius:10px;padding:0 12px}
+.test-out{font-size:12px;padding:0 18px 16px}
+.test-out .ok{color:var(--ok)} .test-out .err{color:var(--bad)}
+.seg{display:flex;gap:8px;flex-wrap:wrap}
+.seg button{flex:1;min-width:130px;border-radius:var(--r-sm);padding:12px;font-size:13px;font-weight:700;
+  background:#f4f2fd;color:var(--ink2)}
+.seg button.on{background:linear-gradient(100deg,var(--violet),var(--violet2));color:#fff;
+  box-shadow:0 8px 20px rgba(109,94,252,.25)}
+
+/* ---------- 底部 Tab ---------- */
+.tabbar{position:fixed;left:0;right:0;bottom:0;z-index:50;display:flex;justify-content:center;
+  padding:10px 12px calc(10px + env(safe-area-inset-bottom));pointer-events:none}
+.tabbar-inner{display:flex;width:100%;max-width:494px;background:rgba(255,255,255,.96);
+  border-radius:24px;padding:7px 6px;box-shadow:0 10px 40px rgba(50,40,110,.2);
+  backdrop-filter:blur(12px);pointer-events:auto}
+.tab{flex:1;background:transparent;border-radius:18px;padding:7px 2px 5px;color:var(--mute);
+  display:flex;flex-direction:column;align-items:center;gap:3px;font-size:10px;font-weight:700;transition:.18s}
+.tab svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.tab.on{background:linear-gradient(100deg,var(--violet),var(--violet2));color:#fff}
+.fab{position:fixed;right:max(16px,calc(50vw - 244px));bottom:calc(94px + env(safe-area-inset-bottom));
+  width:54px;height:54px;border-radius:50%;background:linear-gradient(140deg,var(--pink),#ff9a5b);
+  color:#fff;font-size:30px;font-weight:300;line-height:54px;text-align:center;z-index:49;
+  box-shadow:0 10px 26px rgba(255,107,139,.45)}
+
+/* ---------- 底部弹出面板 ---------- */
+.mask{display:none;position:fixed;inset:0;background:rgba(24,20,50,.45);z-index:100;align-items:flex-end;justify-content:center}
+.mask.open{display:flex}
+.sheet{background:#fff;width:100%;max-width:520px;border-radius:28px 28px 0 0;padding:12px 22px calc(30px + env(safe-area-inset-bottom));
+  max-height:88vh;overflow:auto;animation:up .26s cubic-bezier(.2,.8,.3,1)}
+@keyframes up{from{transform:translateY(100%)}to{transform:none}}
+.sheet .handle{width:42px;height:4px;border-radius:4px;background:#e2e0ef;margin:0 auto 18px}
+.sheet h3{margin:0 0 4px;font-size:21px;font-weight:800}
+.sheet .dsub{margin:0 0 20px;font-size:12px;color:var(--mute)}
+.sheet .foot{display:flex;gap:10px;margin-top:20px}
+.sheet .foot .btn{flex:1;text-align:center}
+
+@media(min-width:560px){
+  .app{padding-top:18px}
+  .hero{border-radius:36px;margin:0 16px}
+  .content{margin-top:-42px}
+  .fab{right:calc(50vw - 244px)}
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="hero">
+    <div class="hero-top">
+      <div class="brand">追剧助手<small>CARDS EDITION</small></div>
+      <div class="round" id="heroBadge">—</div>
+    </div>
+    <h1 id="heroTitle">放映中</h1>
+    <div class="sub" id="heroSub">正在加载追剧数据…</div>
+    <div class="big"><b id="heroNum">--</b><span id="heroUnit">下次同步</span></div>
+    <div class="rail"><i id="heroRail" style="width:0%"></i></div>
+  </header>
+
+  <div class="content">
+    <!-- Tab 1 追剧 -->
+    <section class="pane on" id="pane-shows">
+      <div class="stats">
+        <div class="stat"><b id="stTotal">0</b><span>在追</span></div>
+        <div class="stat"><b id="stEps">0</b><span>已入库集数</span></div>
+        <div class="stat"><b id="stSrc">0</b><span>搜索源</span></div>
+      </div>
+      <div class="sec-title"><h2>我的追剧</h2><span class="mini" onclick="Chase.syncAll()">全部同步 →</span></div>
+      <div id="showRows"></div>
+      <div class="card tight" style="margin-top:4px">
+        <div class="sec-title" style="margin:0 0 12px"><h2 style="font-size:16px">快速添加</h2></div>
+        <div class="field"><label>剧名</label><input id="addName" placeholder="想追什么？"></div>
+        <div class="field"><label>分享链接</label><input id="addUrl" placeholder="夸克 / 阿里 / 115"></div>
+        <div class="grid2">
+          <div class="field"><label>提取码</label><input id="addPwd" placeholder="可留空"></div>
+          <div class="field"><label>类型</label><select id="addKind"><option value="tv">剧集</option><option value="movie">电影</option></select></div>
+        </div>
+        <div class="field"><label>同步间隔 / 分钟</label><input id="addInterval" type="number" value="10" min="1" max="1440"></div>
+        <div class="checkline"><input type="checkbox" id="addAuto"><label for="addAuto">自动订阅（按名称搜索网盘资源）</label></div>
+        <button class="btn primary" style="width:100%" onclick="addShow()">加入追剧</button>
+      </div>
+    </section>
+
+    <!-- Tab 2 影视同步 -->
+    <section class="pane" id="pane-folders">
+      <div class="sec-title"><h2>同步目录</h2><span class="mini" onclick="Chase.syncFolders()">全部同步 →</span></div>
+      <button class="btn primary" style="width:100%;margin-bottom:16px" onclick="openFolder()">＋ 新增目录</button>
+      <div id="folderRows"></div>
+    </section>
+
+    <!-- Tab 3 发现 -->
+    <section class="pane" id="pane-search">
+      <div class="card">
+        <div class="field"><label>搜索网盘资源</label><input id="kw" placeholder="输入剧名或资源名" onkeydown="if(event.key==='Enter')doSearch()"></div>
+        <div class="checkline" style="gap:16px">
+          <label><input type="checkbox" class="cloud" value="quark" checked> 夸克</label>
+          <label><input type="checkbox" class="cloud" value="aliyun" checked> 阿里</label>
+          <label><input type="checkbox" class="cloud" value="115" checked> 115</label>
+        </div>
+        <button class="btn primary" style="width:100%" onclick="doSearch()">开始搜索</button>
+      </div>
+      <p id="searchInfo" style="font-size:12px;color:var(--mute);margin:4px 6px 0"></p>
+      <div id="searchResults"></div>
+    </section>
+
+    <!-- Tab 4 日志 -->
+    <section class="pane" id="pane-logs">
+      <div class="sec-title"><h2>运行日志</h2><span class="mini" onclick="Chase.refresh('logs')">刷新 →</span></div>
+      <div class="card tight" id="logRows"></div>
+    </section>
+
+    <!-- Tab 5 我的 / 设置 -->
+    <section class="pane" id="pane-settings">
+      <div class="card">
+        <div class="sec-title" style="margin:0 0 12px"><h2 style="font-size:16px">界面主题</h2></div>
+        <p style="font-size:12px;color:var(--mute);margin:0 0 14px">切换后页面会重新加载，三套主题的布局与组件形态完全不同。</p>
+        <div class="seg" id="themeSeg">
+          {% for key, label in theme_labels.items() %}
+          <button data-theme="{{ key }}" class="{% if key == theme %}on{% endif %}">{{ label }}</button>
+          {% endfor %}
+        </div>
+        <button class="btn plain sm" id="logoutBtn" style="display:none;width:100%;margin-top:14px" onclick="Chase.logout()">退出登录</button>
+      </div>
+      <div class="card">
+        <div class="sec-title" style="margin:0 0 8px"><h2 style="font-size:16px">系统体检</h2>
+          <span class="mini" onclick="Chase.runHealth()">立即体检 →</span></div>
+        <div id="healthMeta" style="font-size:13px;color:var(--ink2)">还没有体检记录</div>
+        <ul id="healthIssues" style="padding-left:18px;font-size:12px;color:var(--ink2);margin:10px 0 0"></ul>
+      </div>
+      <div class="sec-title"><h2>参数设置</h2><span class="mini" onclick="saveSettings()">保存全部 →</span></div>
+      <div id="settingsGroups"></div>
+    </section>
+  </div>
+</div>
+
+<!-- 底部 Tab -->
+<nav class="tabbar" aria-label="主导航"><div class="tabbar-inner">
+  <button class="tab on" data-pane="shows"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="3"/><path d="M8 21h8M12 18v3"/></svg>追剧</button>
+  <button class="tab" data-pane="folders"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>目录</button>
+  <button class="tab" data-pane="search"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>发现</button>
+  <button class="tab" data-pane="logs"><svg viewBox="0 0 24 24"><path d="M5 4h14v16H5zM9 8h6M9 12h6M9 16h4"/></svg>日志</button>
+  <button class="tab" data-pane="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg>我的</button>
+</div></nav>
+<button class="fab" id="fab" aria-label="快速添加" onclick="jumpAdd()">＋</button>
+
+<!-- 编辑订阅 -->
+<div class="mask" id="editMask"><div class="sheet">
+  <div class="handle"></div><h3>编辑订阅</h3><p class="dsub">留空的链接与提取码表示不修改。</p>
+  <div class="field"><label>名称</label><input id="edName"></div>
+  <div class="field"><label>分享链接</label><input id="edUrl" placeholder="留空表示不修改"></div>
+  <div class="field"><label>提取码</label><input id="edPwd" placeholder="留空表示不修改"></div>
+  <div class="field"><label>同步间隔 / 分钟</label><input id="edInterval" type="number" min="1" max="1440"></div>
+  <div class="foot"><button class="btn plain" onclick="closeSheet('editMask')">取消</button><button class="btn primary" onclick="saveEdit()">保存</button></div>
+</div></div>
+
+<!-- 编辑目录 -->
+<div class="mask" id="folderMask"><div class="sheet">
+  <div class="handle"></div><h3 id="fmTitle">同步目录</h3><p class="dsub">Alist 目录与目标目录均以 / 开头。</p>
+  <div class="field"><label>Alist 目录</label><input id="fmAlist" placeholder="/网盘/剧集"></div>
+  <div class="field"><label>目标目录</label><input id="fmTarget" placeholder="/media/剧集"></div>
+  <div class="field"><label>媒体库</label><input id="fmLib" placeholder="可留空"></div>
+  <div class="field"><label>同步间隔 / 分钟</label><input id="fmInterval" type="number" value="120" min="5" max="1440"></div>
+  <div class="checkline" style="margin-top:4px"><input type="checkbox" id="fmEnabled" checked><label for="fmEnabled">启用</label></div>
+  <div class="foot"><button class="btn plain" onclick="closeSheet('folderMask')">取消</button><button class="btn primary" onclick="saveFolder()">保存</button></div>
+</div></div>
+
+<script src="/static/app-core.js"></script>
+<script>
+const E = Chase.esc, $ = Chase.$;
+let editingId = null, fmId = null;
+const COVERS = [
+  ['#6d5efc','#a855f7'], ['#ff6b8b','#ff9a5b'], ['#31c9d6','#4d8bff'],
+  ['#f368a0','#a855f7'], ['#22c1a4','#31c9d6'], ['#ffa45c','#ff6b8b']
+];
+function coverOf(name){
+  let h = 0; for (const ch of String(name || '')) h = (h * 31 + ch.codePointAt(0)) >>> 0;
+  return COVERS[h % COVERS.length];
+}
+
+/* ---------- 底部 Tab ---------- */
+document.querySelectorAll('.tab').forEach(btn => btn.onclick = () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x === btn));
+  document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.id === 'pane-' + btn.dataset.pane));
+  $('fab').style.display = btn.dataset.pane === 'shows' ? 'block' : 'none';
+  const p = btn.dataset.pane;
+  if (p === 'folders') Chase.refresh('folders');
+  if (p === 'logs') Chase.refresh('logs');
+  if (p === 'settings') Chase.refresh(['settings','health']);
+  window.scrollTo({top:0, behavior:'smooth'});
+});
+$('themeSeg').addEventListener('click', e => {
+  const b = e.target.closest('[data-theme]'); if (b) Chase.switchTheme(b.dataset.theme);
+});
+function jumpAdd(){
+  document.querySelector('.tab[data-pane="shows"]').click();
+  const el = $('addName'); if (el) el.scrollIntoView({behavior:'smooth', block:'center'});
+  setTimeout(() => el && el.focus(), 300);
+}
+
+Chase.on('auth', a => { $('logoutBtn').style.display = a.enabled ? 'block' : 'none'; });
+Chase.on('status', s => {
+  $('stTotal').textContent = s.total || 0;
+  $('stSrc').textContent = s.pansou_sources || 0;
+  $('heroBadge').textContent = s.state && s.state.running ? '同步中' : '空闲';
+});
+
+/* ---------- 追剧卡片流 ---------- */
+Chase.on('shows', list => {
+  $('stEps').textContent = list.reduce((a, s) => a + (s.ep_count || 0), 0);
+  $('showRows').innerHTML = list.length ? list.map(s => {
+    const c = Chase.countdown(s), st = Chase.stateOf(s), cv = coverOf(s.name);
+    return '<article class="show">'
+      + '<div class="show-cover" style="background:linear-gradient(120deg,' + cv[0] + ',' + cv[1] + ')">'
+        + '<span class="initial">' + E(String(s.name || '?').trim().charAt(0) || '?') + '</span>'
+        + '<span class="badge">' + (s.ep_count || 0) + ' 集</span></div>'
+      + '<div class="show-body"><h3>' + E(s.name) + '</h3>'
+      + '<div class="chips">'
+        + '<span class="chip">' + E(Chase.PLAT[s.platform] || s.platform || '其它') + '</span>'
+        + (s.auto ? '<span class="chip auto">自动订阅</span>' : '')
+        + '<span class="chip ' + st.key + '">' + st.text + '</span>'
+        + '<span class="chip gray">每 ' + (s.interval_min || 10) + ' 分钟</span>'
+      + '</div>'
+      + '<div class="show-meta">' + E(s.mount_path || '') + (s.last_msg ? '<br>' + E(s.last_msg) : '') + '</div>'
+      + '<div class="progress"><i style="width:' + Math.round(c.pct * 100) + '%"></i></div>'
+      + '<div class="progress-label"><span>下次同步</span><b>' + E(c.text) + '</b></div>'
+      + '<div class="acts">'
+        + '<button class="b-solid" onclick="Chase.syncOne(' + s.id + ')">立即同步</button>'
+        + '<button class="b-soft" data-edit="' + s.id + '">编辑</button>'
+        + '<button class="b-gray" onclick="Chase.toggleShow(' + s.id + ')">' + (s.enabled ? '暂停' : '恢复') + '</button>'
+      + '</div>'
+      + '<div class="more">'
+        + '<button onclick="Chase.setInterval(' + s.id + ',' + (s.interval_min || 10) + ')">改间隔</button>'
+        + (s.auto ? '<button onclick="Chase.renew(' + s.id + ')">重新换源</button>' : '<button onclick="Chase.tidyShow(' + s.id + ')">整理集名</button>')
+        + '<button class="b-danger" style="color:var(--bad)" data-del="' + s.id + '" data-name="' + E(s.name) + '">删除</button>'
+      + '</div></div></article>';
+  }).join('') : '<div class="empty"><b>还没有追剧</b>用下方的快速添加，或去「发现」搜个资源吧</div>';
+});
+Chase.on('tick', () => {
+  document.querySelectorAll('#showRows .show').forEach((el, i) => {
+    const s = Chase.data.shows[i]; if (!s) return;
+    const c = Chase.countdown(s);
+    const b = el.querySelector('.progress-label b'), bar = el.querySelector('.progress i');
+    if (b) b.textContent = c.text;
+    if (bar) bar.style.width = Math.round(c.pct * 100) + '%';
+  });
+  const list = Chase.data.shows || [];
+  let best = null;
+  list.forEach(s => { const c = Chase.countdown(s); if (c.due && (!best || c.due < best.due)) best = c; });
+  $('heroNum').textContent = best ? best.text : '待命中';
+  $('heroUnit').textContent = best ? best.sub || '下次同步' : '没有在追的剧';
+  $('heroRail').style.width = best ? Math.round(best.pct * 100) + '%' : '0%';
+  $('heroTitle').textContent = list.length ? '追剧中 · ' + list.length + ' 部' : '放映中';
+  $('heroSub').textContent = list.length
+    ? '共 ' + list.reduce((a, s) => a + (s.ep_count || 0), 0) + ' 集已入库'
+    : '先添加一部剧，开始自动追更';
+});
+$('showRows').addEventListener('click', e => {
+  const ed = e.target.closest('[data-edit]'), del = e.target.closest('[data-del]');
+  if (ed) openEdit(Number(ed.dataset.edit));
+  if (del && confirm('删除订阅「' + del.dataset.name + '」？'))
+    Chase.delShow(Number(del.dataset.del)).catch(err => Chase.toast(err.message, true));
+});
+function addShow(){
+  const name = $('addName').value.trim(), url = $('addUrl').value.trim(), pwd = $('addPwd').value.trim();
+  const auto = $('addAuto').checked;
+  if (!name) return Chase.toast('先填剧名', true);
+  if (!auto && !url) return Chase.toast('自动订阅之外需要分享链接', true);
+  Chase.addShow({name, url, pwd, auto, kind: $('addKind').value,
+    interval_min: parseInt($('addInterval').value, 10) || 10})
+    .then(() => { $('addName').value = ''; $('addUrl').value = ''; $('addPwd').value = ''; })
+    .catch(e => Chase.toast(e.message, true));
+}
+function openEdit(id){
+  const s = Chase.data.shows.find(x => x.id === id); if (!s) return;
+  editingId = id;
+  $('edName').value = s.name || ''; $('edUrl').value = ''; $('edPwd').value = '';
+  $('edInterval').value = s.interval_min || 10;
+  openSheet('editMask');
+}
+async function saveEdit(){
+  try {
+    await Chase.editShow(editingId, {name: $('edName').value.trim(), url: $('edUrl').value.trim(),
+      pwd: $('edPwd').value.trim(), interval_min: Number($('edInterval').value || 10)});
+    closeSheet('editMask');
+  } catch(e){ Chase.toast(e.message, true); }
+}
+
+/* ---------- 目录卡片 ---------- */
+Chase.on('folders', rows => {
+  $('folderRows').innerHTML = rows.length ? rows.map(f =>
+    '<div class="row-card"><h3>' + E(f.alist_path || '') + '</h3>'
+    + '<div class="sub">' + E(f.target_path || '') + '</div>'
+    + '<div class="chips" style="margin-top:10px">'
+      + '<span class="chip">' + E(f.library || '未指定库') + '</span>'
+      + '<span class="chip ' + (f.enabled ? 'ok' : 'off') + '">' + (f.enabled ? '启用' : '停用') + '</span>'
+      + '<span class="chip gray">每 ' + (f.interval_min || 0) + ' 分</span>'
+      + '<span class="chip gray">+' + (f.last_new || 0) + '</span>'
+    + '</div>'
+    + '<div class="sub" style="margin-top:8px">上次 ' + E(f.last_sync || '--') + ' · 下次 ' + E(f.next_sync || '--') + '</div>'
+    + (f.last_msg ? '<div class="sub" style="margin-top:4px">' + E(f.last_msg) + '</div>' : '')
+    + '<div class="acts">'
+      + '<button class="b-solid" onclick="Chase.syncFolder(' + f.id + ')">同步</button>'
+      + '<button class="b-soft" onclick="openFolder(' + f.id + ')">编辑</button>'
+      + '<button class="b-gray" onclick="Chase.toggleFolder(' + f.id + ',' + (f.enabled ? 0 : 1) + ')">' + (f.enabled ? '停用' : '启用') + '</button>'
+      + '<button class="b-danger" onclick="delFolder(' + f.id + ')">删</button>'
+    + '</div></div>').join('') : '<div class="empty"><b>还没有同步目录</b>点上方按钮新增一个</div>';
+});
+function openFolder(id){
+  fmId = id || null;
+  const f = id ? Chase.data.folders.find(x => x.id === id) : null;
+  $('fmTitle').textContent = f ? '编辑「' + (f.alist_path || '') + '」' : '新增同步目录';
+  $('fmAlist').value = f ? (f.alist_path || '') : '';
+  $('fmTarget').value = f ? (f.target_path || '') : '';
+  $('fmLib').value = f ? (f.library || '') : '';
+  $('fmInterval').value = f ? (f.interval_min || 120) : 120;
+  $('fmEnabled').checked = f ? !!f.enabled : true;
+  openSheet('folderMask');
+}
+async function saveFolder(){
+  try {
+    await Chase.saveFolder({alist_path: $('fmAlist').value.trim(), target_path: $('fmTarget').value.trim(),
+      library: $('fmLib').value.trim(), interval_min: Number($('fmInterval').value || 120),
+      enabled: $('fmEnabled').checked}, fmId);
+    closeSheet('folderMask');
+  } catch(e){ Chase.toast(e.message, true); }
+}
+function delFolder(id){
+  if (!confirm('删除该同步目录配置？已生成的媒体文件会保留。')) return;
+  Chase.deleteFolder(id).catch(e => Chase.toast(e.message, true));
+}
+
+/* ---------- 发现 ---------- */
+async function doSearch(){
+  const kw = $('kw').value.trim();
+  if (!kw) return Chase.toast('输入关键词', true);
+  const types = [...document.querySelectorAll('.cloud:checked')].map(x => x.value).join(',');
+  if (!types) return Chase.toast('至少选一个网盘', true);
+  $('searchInfo').textContent = '搜索中…';
+  try { await Chase.search(kw, types); }
+  catch(e){ $('searchInfo').textContent = ''; Chase.toast('搜索失败: ' + e.message, true); }
+}
+Chase.on('search', d => {
+  const res = d.results || {}, srcs = d.sources || [], bad = srcs.filter(s => !s.ok);
+  let line = '共 ' + Object.values(res).reduce((a, b) => a + b.length, 0) + ' 条 · '
+    + (srcs.length - bad.length) + '/' + srcs.length + ' 个源可用';
+  if (d.hidden) line += ' · 已隐藏 ' + d.hidden + ' 条';
+  if (bad.length) line += ' · 失败源：' + bad.map(s => (s.name || s.url) + '（' + (s.error || '不可用') + '）').join('，');
+  $('searchInfo').textContent = line;
+  const order = ['quark', 'aliyun', '115'];
+  $('searchResults').innerHTML = order.map(cloud => {
+    const items = res[cloud] || [];
+    if (!items.length) return '';
+    return '<div class="res-head"><h2>' + E(Chase.PLAT[cloud] || cloud) + '</h2><span>' + items.length + ' 条</span></div>'
+      + items.map(it => '<div class="row-card">'
+        + '<h3>' + (it.boost ? '<span class="chip auto" style="margin-right:6px">推荐</span>' : '') + E(it.note || '(无标题)') + '</h3>'
+        + '<div class="sub">' + [it.datetime, it.password ? '提取码 ' + E(it.password) : '', it.source].filter(Boolean).map(E).join(' · ') + '</div>'
+        + '<div class="acts">'
+          + '<a class="b-soft" style="text-align:center;line-height:36px" href="' + E(it.url) + '" target="_blank" rel="noreferrer">打开分享</a>'
+          + '<button class="b-solid" data-note="' + E(it.note || '') + '" data-url="' + E(it.url || '') + '"'
+          + ' data-pwd="' + E(it.password || '') + '" onclick="prefill(this)">加入追剧</button>'
+        + '</div></div>').join('');
+  }).join('') || '<div class="empty"><b>没有结果</b>换个关键词，或只保留可用的网盘来源再试</div>';
+});
+function prefill(btn){
+  document.querySelector('.tab[data-pane="shows"]').click();
+  $('addName').value = (btn.dataset.note || '').slice(0, 40);
+  $('addUrl').value = btn.dataset.url || '';
+  $('addPwd').value = btn.dataset.pwd || '';
+  jumpAdd();
+}
+
+/* ---------- 日志 ---------- */
+Chase.on('logs', logs => {
+  $('logRows').innerHTML = (logs || []).slice(0, 150).map(l =>
+    '<div class="logline"><time>' + E(String(l.ts || '').slice(5, 16)) + '</time>'
+    + '<span class="lvl ' + E(l.level || '') + '">' + E(l.level || '') + '</span>'
+    + '<p>' + E(l.message || '') + '</p></div>').join('')
+    || '<div class="empty">还没有日志</div>';
+});
+
+/* ---------- 设置 / 体检 ---------- */
+Chase.on('settings', groups => {
+  $('settingsGroups').innerHTML = (groups || []).map(g =>
+    '<div class="group"><div class="group-head"><div><h3>' + E(g.title) + '</h3><p>' + E(g.desc || '') + '</p></div>'
+    + (g.test ? '<button class="btn sm" data-test="' + E(g.test) + '">测试连接</button>' : '') + '</div>'
+    + '<div class="group-body">' + (g.fields || []).map(fieldHtml).join('') + '</div>'
+    + '<div class="test-out"></div></div>').join('')
+    || '<div class="empty">没有可配置项</div>';
+  (groups || []).forEach(g => (g.fields || []).forEach(f => {
+    if (f.type === 'list') Chase.fillListField(f);
+    else { const el = $('sf_' + f.key); if (el && f.type === 'json') el.value = f.value || '[]'; }
+  }));
+});
+function fieldHtml(f){
+  const id = 'sf_' + f.key;
+  let ctrl;
+  if (f.type === 'bool') ctrl = '<div class="checkline" style="margin:0"><input type="checkbox" id="' + id + '" ' + (String(f.value) === '1' ? 'checked' : '') + '><label for="' + id + '">启用</label></div>';
+  else if (f.type === 'select') ctrl = '<select id="' + id + '">' + (f.options || []).map(o =>
+    '<option value="' + E(o[0]) + '" ' + (String(o[0]) === String(f.value) ? 'selected' : '') + '>' + E(o[1]) + '</option>').join('') + '</select>';
+  else if (f.type === 'list') ctrl = '<div id="' + id + '"></div><button type="button" class="btn sm" style="margin-top:8px" onclick="Chase.addListRow($(\'' + id + '\'),\'\')">添加一条</button>';
+  else if (f.type === 'json') ctrl = '<textarea id="' + id + '" rows="4" spellcheck="false"></textarea>';
+  else {
+    const typ = f.secret ? 'password' : (f.type === 'int' ? 'number' : 'text');
+    const ph = f.secret ? (f.has_value ? '已设置，留空表示不修改' : '未设置') : (f.placeholder || '');
+    ctrl = '<input type="' + typ + '" id="' + id + '" value="' + E(f.secret ? '' : (f.value || '')) + '" placeholder="' + E(ph) + '">';
+  }
+  const srcLabel = {database:'已保存', env:'环境变量', default:'默认值'}[f.source] || f.source;
+  return '<div class="sfield"><label class="sflabel" for="' + id + '">' + E(f.label) + '</label>' + ctrl
+    + (f.hint ? '<div class="sfhint">' + E(f.hint) + '</div>' : '')
+    + '<div class="sfhint">来源：' + E(srcLabel)
+    + (f.source === 'database' ? ' · <a href="javascript:;" data-clear="' + E(f.key) + '" data-label="' + E(f.label) + '">清除</a>' : '')
+    + '</div></div>';
+}
+$('settingsGroups').addEventListener('click', async e => {
+  const t = e.target.closest('[data-test]'), c = e.target.closest('[data-clear]');
+  if (t) {
+    try {
+      let values = {}; try { values = Chase.collectSettings(); } catch(err){}
+      const d = await Chase.testSettings(t.dataset.test, values);
+      t.closest('.group').querySelector('.test-out').innerHTML = (d.results || []).map(r =>
+        '<div class="' + (r.ok ? 'ok' : 'err') + '">' + (r.ok ? '通过' : '失败') + ' · ' + E(r.target) + '：' + E(r.msg) + '</div>').join('');
+    } catch(err){ Chase.toast('测试失败: ' + err.message, true); }
+  }
+  if (c && confirm('清除「' + c.dataset.label + '」的已保存值？')) {
+    try { await Chase.clearSetting(c.dataset.clear); } catch(err){ Chase.toast(err.message, true); }
+  }
+});
+async function saveSettings(){
+  try { await Chase.saveSettings(Chase.collectSettings()); }
+  catch(e){ Chase.toast('保存失败: ' + e.message, true); }
+}
+Chase.on('health', r => {
+  if (!r) { $('healthMeta').textContent = '还没有体检记录，点「立即体检」跑一次'; $('healthIssues').innerHTML = ''; return; }
+  $('healthMeta').innerHTML = '最近体检 <b>' + E(String(r.ts || '').replace('T', ' ').slice(0, 16)) + '</b>'
+    + ' · 检查 <b>' + (r.shows || 0) + '</b> 部 · 异常 <b>' + (r.issues || 0) + '</b> 部 · 触发修复 <b>' + (r.fixed || 0) + '</b> 部';
+  $('healthIssues').innerHTML = r.issues
+    ? String(r.detail || '').split('；').filter(Boolean).map(x => '<li>' + E(x) + '</li>').join('')
+    : '<li>全部正常</li>';
+});
+
+/* ---------- 底部弹层 ---------- */
+function openSheet(id){ $(id).classList.add('open'); }
+function closeSheet(id){ $(id).classList.remove('open'); }
+document.querySelectorAll('.mask').forEach(m => m.onclick = e => { if (e.target === m) closeSheet(m.id); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') document.querySelectorAll('.mask.open').forEach(m => closeSheet(m.id));
+});
+
+Chase.start({foldersWhenVisible:true});
+</script>
+</body>
+</html>

@@ -10,6 +10,7 @@
 import base64
 import os
 import re
+import shlex
 import shutil
 import tarfile
 import threading
@@ -24,7 +25,8 @@ STAGE_ENABLED = os.environ.get("STAGE_ENABLED", "0").strip().lower() in ("1", "t
 
 
 def sq(x):
-    return "'" + str(x).replace("'", "'\\''") + "'"
+    # 统一用标准库做 shell 转义，避免自写引号规则出现遗漏
+    return shlex.quote(str(x))
 
 
 def reset(base):
@@ -72,7 +74,9 @@ def clean_dir_name(name):
     n = _strip_sort_letter(n)
     n = base_title(n)
     n = re.sub(r"\s{2,}", " ", n).strip(" ._-")
-    return n or (name or "").strip()
+    # 修：原来在清洗结果为空时兜底返回「未经过滤的原值」，
+    # 使 name='..' 之类的输入可经 /api/pending/rename 写出媒体库（路径穿越）。
+    return n
 
 
 def _xml(t):
@@ -117,15 +121,47 @@ def _nfo_text(tag, title, year="", plot="", tmdb_id=None, season=None):
     return "\n".join(parts) + "\n"
 
 
-def nfo_files(clean, is_movie, seasons=()):
+def _nfo_settled(target_base, rel, require_tmdb=True):
+    """目标 nfo 已就位且（按要求）含 tmdb id，且未开启覆盖更新时，无需再查 TMDB。"""
+    if not target_base:
+        return False
+    try:
+        import settings
+        if settings.get_bool("NFO_OVERWRITE"):
+            return False
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(target_base, *rel.split("/")), encoding="utf-8") as f:
+            head = f.read(8192)
+    except Exception:
+        return False
+    return ("<uniqueid" in head) if require_tmdb else True
+
+
+def _read_tmdb_id(target_base, rel):
+    """从已存在的 tvshow.nfo 里读出 tmdb id，避免为了查季信息再搜一次剧名。"""
+    try:
+        with open(os.path.join(target_base, *rel.split("/")), encoding="utf-8") as f:
+            m = re.search(r"<uniqueid[^>]*>\s*(\d+)\s*</uniqueid>", f.read(8192))
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def nfo_files(clean, is_movie, seasons=(), target_base=None):
     """生成 nfo 内容 [(相对路径, 文本)]；TMDB 拿不到时仍写基础 nfo。
 
-    直接写库（folders._write_direct）与暂存模式（write_nfo）共用。
+    target_base：直接写库时传入目标剧集目录，用于短路——已存在且完整的 nfo
+    不再重复查 TMDB（开启 NFO_OVERWRITE 时仍全量生成，交由内容比较决定是否更新）。
+    暂存模式（write_nfo）不传，保持原行为。
     """
     import metadata as M
     files = []
     title = base_title(clean) if not is_movie else clean
     if is_movie:
+        if _nfo_settled(target_base, "movie.nfo"):
+            return files
         try:
             hit = M.search_series(title, kind="movie") or {}
         except Exception:
@@ -134,24 +170,31 @@ def nfo_files(clean, is_movie, seasons=()):
             "movie", title, (hit.get("release_date") or "")[:4],
             hit.get("overview") or "", hit.get("id"))))
         return files
-    try:
-        hit = M.search_series(title, kind="tv") or {}
-    except Exception:
-        hit = {}
-    tid = hit.get("id")
-    files.append(("tvshow.nfo", _nfo_text(
-        "tvshow", title, (hit.get("first_air_date") or "")[:4],
-        hit.get("overview") or "", tid)))
+    tv_rel = "tvshow.nfo"
+    tid = None
+    if _nfo_settled(target_base, tv_rel):
+        tid = _read_tmdb_id(target_base, tv_rel)
+    else:
+        try:
+            hit = M.search_series(title, kind="tv") or {}
+        except Exception:
+            hit = {}
+        tid = hit.get("id")
+        files.append((tv_rel, _nfo_text(
+            "tvshow", title, (hit.get("first_air_date") or "")[:4],
+            hit.get("overview") or "", tid)))
     if tid:
         for sn in sorted({int(s) for s in seasons if s and str(s).isdigit()}):
+            srel = f"Season {sn:02d}/season.nfo"
+            if _nfo_settled(target_base, srel, require_tmdb=False):
+                continue
             try:
                 data = M.season_full(tid, sn) or {}
             except Exception:
                 continue
             if data.get("overview") or data.get("name"):
-                files.append((f"Season {sn:02d}/season.nfo",
-                              _nfo_text("season", data.get("name") or "", "",
-                                        data.get("overview") or "", None, sn)))
+                files.append((srel, _nfo_text("season", data.get("name") or "", "",
+                                              data.get("overview") or "", None, sn)))
     return files
 
 
