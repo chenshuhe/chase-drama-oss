@@ -14,6 +14,11 @@ import urllib.request
 
 TMDB_KEY = os.environ.get("TMDB_API_KEY", "")
 TMDB_PROXY = os.environ.get("TMDB_PROXY", "")
+
+
+def tmdb_configured():
+    """Return whether a TMDB API key is available for title search."""
+    return bool((TMDB_KEY or "").strip())
 LANG = "zh-CN"
 
 _opener = None
@@ -227,11 +232,11 @@ def _search_series_uncached(name, year=None, kind="tv"):
 
 def search_tv_list(name, kind="tv", limit=10):
     """搜索候选列表（供手动绑定选择），返回精简字段。"""
+    if not tmdb_configured():
+        raise RuntimeError("尚未配置 TMDB API Key，请先到设置 → TMDB 元数据填写")
+    kind = "movie" if kind == "movie" else "tv"
     for query in search_candidates(name):
-        try:
-            res = tmdb(f"/search/{kind}", query=query)
-        except Exception:
-            return []
+        res = tmdb(f"/search/{kind}", query=query)
         items = res.get("results") or []
         if not items:
             continue
@@ -265,10 +270,11 @@ def _search_one(query, year=None, kind="tv"):
 
     def score(it):
         s = 0.0
-        n = _norm(it.get("name") or it.get("title") or "")
-        if n == want:
+        names = [_norm(it.get("name") or it.get("title") or ""),
+                 _norm(it.get("original_name") or it.get("original_title") or "")]
+        if want in names:
             s += 100
-        elif want and (want in n or n in want):
+        elif want and any(want in n or n in want for n in names if n):
             s += 60
         if year:
             d = (it.get("first_air_date") or it.get("release_date") or "")[:4]
@@ -288,6 +294,47 @@ def _search_one(query, year=None, kind="tv"):
 
 def tv_full(tv_id):
     return tmdb(f"/tv/{tv_id}", append_to_response="credits,external_ids")
+
+
+def series_detail(tv_id):
+    """剧集详情（含可选择的季列表）；用于手动匹配时展开选择具体季。"""
+    try:
+        tid = int(tv_id)
+    except (TypeError, ValueError):
+        return {}
+    if not tid:
+        return {}
+    return _cached(("series-detail", tid), lambda: _series_detail_uncached(tid))
+
+
+def _series_detail_uncached(tv_id):
+    d = tmdb(f"/tv/{tv_id}")
+    if not d or not d.get("id"):
+        return {}
+    seasons = []
+    for s in d.get("seasons") or []:
+        sn = s.get("season_number")
+        if sn is None:
+            continue
+        seasons.append({
+            "season_number": int(sn),
+            "name": s.get("name") or "",
+            "episode_count": int(s.get("episode_count") or 0),
+            "air_date": s.get("air_date") or "",
+            "poster": s.get("poster_path") or "",
+        })
+    seasons.sort(key=lambda x: x["season_number"])
+    return {
+        "id": d.get("id"),
+        "name": d.get("name") or "",
+        "original": d.get("original_name") or "",
+        "year": (d.get("first_air_date") or "")[:4],
+        "overview": d.get("overview") or "",
+        "poster": d.get("poster_path") or "",
+        "score": round(float(d.get("vote_average") or 0), 1),
+        "seasons": seasons,
+        "number_of_seasons": d.get("number_of_seasons"),
+    }
 
 
 def season_full(tv_id, season):
@@ -404,7 +451,7 @@ def apply_series_metadata(em, series_id, tv, poster=None, fanart=None):
 _EP_PLACEHOLDER = re.compile(r"^第\s*\d+\s*集$")
 
 
-def apply_episode_metadata(em, series_id, tv_id, season, poster_fallback=None):
+def apply_episode_metadata(em, series_id, tv_id, season, poster_fallback=None, episodes=None):
     """按季拉取 TMDB 分集，写入季内每一集的标题/简介/播出日期（可选上传剧照）。"""
     try:
         sd = season_full(tv_id, season)
@@ -413,7 +460,19 @@ def apply_episode_metadata(em, series_id, tv_id, season, poster_fallback=None):
     tmd = {int(e.get("episode_number") or 0): e for e in (sd.get("episodes") or [])}
     if not tmd:
         return 0
-    eps = [e for e in em.episodes(series_id) if int(e.get("ParentIndexNumber") or 0) == int(season)]
+    allowed = None
+    if episodes is not None:
+        allowed = set()
+        for value in episodes:
+            try:
+                num = int(value)
+            except (TypeError, ValueError):
+                continue
+            if num >= 1:
+                allowed.add(num)
+    eps = [e for e in em.episodes(series_id)
+           if int(e.get("ParentIndexNumber") or 0) == int(season)
+           and (allowed is None or int(e.get("IndexNumber") or 0) in allowed)]
     n = 0
     for ep in eps:
         idx = int(ep.get("IndexNumber") or 0)

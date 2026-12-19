@@ -1,0 +1,64 @@
+/* TMDB folder-like season / episode multi-select tree (shared across themes). */
+#tmdbMask{
+  /* Resolve each theme's own tokens instead of assuming classic's names. */
+  --tp-surface:var(--paper-3,var(--card,var(--sheet,#fff)));
+  --tp-surface-2:var(--paper-2,var(--bg,var(--line2,var(--sheet,#fafafa))));
+  --tp-line:var(--rule-2,var(--line,#d9d9d9));
+  --tp-ink:var(--ink,#222);
+  --tp-mute:var(--muted,var(--mute,#777));
+  --tp-accent:var(--accent,var(--violet,#6d5efc));
+  --tp-accent-wash:var(--accent-wash,var(--accent-soft,rgba(109,94,252,.08)));
+  --tp-hover:var(--paper-4,var(--accent-soft,rgba(127,127,127,.1)));
+  --tp-radius:var(--r-sm,10px);
+  --tp-on-accent:#fff;
+}
+body[data-theme="midnight"] #tmdbMask{--tp-on-accent:#08131d}
+/* Keep the modal header/search/footer fixed while the tree itself scrolls.
+   Classic's .modal is a flex column whose body previously overflowed behind
+   the footer; editorial/cards use scrollable dialogs/sheets instead. */
+#tmdbMask .tmdb-modal,#tmdbMask .tmdb-dialog,#tmdbMask .tmdb-sheet{
+  display:flex;flex-direction:column;overflow:hidden;
+}
+#tmdbMask .tmdb-head,#tmdbMask .tmdb-search,#tmdbMask #tmdbPickFoot{flex:0 0 auto}
+#tmdbMask .tmdb-body{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding-right:4px}
+.tp-tree{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.tp-all{display:flex;align-items:flex-start;gap:10px;padding:11px 12px;border:1px solid var(--tp-line);border-radius:var(--tp-radius);background:var(--tp-surface);cursor:pointer;color:var(--tp-ink)}
+.tp-all:hover{border-color:var(--tp-accent)}
+.tp-all-main{min-width:0;flex:1}
+.tp-all b{display:block;font-size:13.5px;font-weight:650;line-height:1.35}
+.tp-all small{display:block;margin-top:2px;font-size:11.5px;line-height:1.45;color:var(--tp-mute)}
+.tp-tree-list{display:flex;flex-direction:column;gap:8px}
+.tp-season{border:1px solid var(--tp-line);border-radius:var(--tp-radius);background:var(--tp-surface);overflow:hidden;transition:border-color .16s ease}
+.tp-season.has-selection{border-color:var(--tp-accent);background:var(--tp-accent-wash)}
+.tp-season-head{display:flex;align-items:center;gap:4px;min-height:52px;padding:7px 8px 7px 4px}
+.tp-chevron{display:inline-flex;align-items:center;justify-content:center;flex:0 0 30px;width:30px;height:30px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--tp-mute);font-size:14px;line-height:1;cursor:pointer;transition:transform .16s ease,background .16s ease}
+.tp-chevron:hover{background:var(--tp-hover);color:var(--tp-ink)}
+.tp-chevron[aria-expanded="true"]{transform:rotate(90deg)}
+.tp-season-label{display:flex;align-items:flex-start;gap:10px;flex:1;min-width:0;padding:4px 4px;cursor:pointer}
+.tp-check{display:inline-block;flex:0 0 16px;width:16px;height:16px;margin:2px 0 0;accent-color:var(--tp-accent);cursor:pointer}
+.tp-season-copy{min-width:0;flex:1}
+.tp-season-title{display:block;font-size:13.5px;font-weight:650;line-height:1.35;overflow-wrap:anywhere}
+.tp-season-sub{display:block;margin-top:2px;font-size:11.5px;line-height:1.45;color:var(--tp-mute)}
+.tp-picked{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:999px;background:var(--tp-accent-wash);color:var(--tp-accent);font-size:10.5px;font-weight:600;vertical-align:1px}
+.tp-eps{border-top:1px solid var(--tp-line);padding:5px 8px 8px 34px;background:var(--tp-surface-2);max-height:300px;overflow:auto}
+.tp-ep{display:flex;align-items:center;gap:8px;padding:6px 5px;border-radius:6px;cursor:pointer;font-size:12.5px;line-height:1.4;color:var(--tp-ink)}
+.tp-ep:hover{background:var(--tp-hover)}
+.tp-ep-num{flex:0 0 auto;min-width:58px;color:var(--tp-mute);font-variant-numeric:tabular-nums;white-space:nowrap}
+.tp-ep-name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tp-note{padding:9px 6px;font-size:12px;line-height:1.5;color:var(--tp-mute)}
+.tp-error{color:var(--bad,#c0392b)}
+.tp-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;padding-top:12px;border-top:1px solid var(--tp-line)}
+.tp-summary{min-width:0;flex:1;font-size:12px;line-height:1.5;color:var(--tp-mute);overflow-wrap:anywhere}
+.tp-actions{display:flex;gap:8px;flex:0 0 auto}
+.tp-btn{height:34px;padding:0 14px;border:1px solid var(--tp-line);border-radius:8px;background:transparent;color:var(--tp-ink);font:inherit;font-size:12.5px;font-weight:600;cursor:pointer}
+.tp-btn:hover{border-color:var(--tp-accent)}
+.tp-btn-primary{border-color:var(--tp-accent);background:var(--tp-accent);color:var(--tp-on-accent)}
+.tp-btn-primary:hover{filter:brightness(1.05)}
+.tp-btn:disabled{opacity:.45;cursor:not-allowed;filter:none}
+.tp-btn:focus-visible,.tp-chevron:focus-visible,.tp-check:focus-visible{outline:2px solid var(--tp-accent);outline-offset:2px}
+@media (max-width:560px){
+  .tp-foot{align-items:stretch;flex-direction:column}
+  .tp-actions{justify-content:flex-end}
+  .tp-eps{padding-left:22px}
+  .tp-ep-num{min-width:50px}
+}

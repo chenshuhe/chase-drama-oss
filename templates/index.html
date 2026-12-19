@@ -185,7 +185,11 @@ main{max-width:1100px;margin:0 auto;padding:0 var(--sp-5) 96px}
 .fld{display:flex;flex-direction:column;gap:6px;min-width:0}
 .fld .lbl{font-size:12px;color:var(--faint)}
 .fld input:not([type=checkbox]),.fld select{width:100%;height:36px}
+.inline-match{display:flex;align-items:center;gap:8px}
+.fld .inline-match input{width:auto;flex:1 1 auto;min-width:0}
+.inline-match .btn{flex:none;white-space:nowrap}
 .fld-name{flex:0 1 220px}
+.fld-search{flex:1 1 180px}
 .fld-url{flex:1 1 300px}
 .fld-pwd{flex:0 0 110px}
 .fld-kind{flex:0 0 132px}
@@ -227,6 +231,16 @@ input[type=checkbox]:checked::after{
   padding:var(--sp-6) 0;text-align:center;color:var(--faint);font-size:13.5px;
 }
 .empty b{display:block;color:var(--muted);font-weight:600;font-size:14.5px;margin-bottom:6px}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.show-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px}
+.show-query{position:relative;flex:1 1 240px;min-width:180px}
+.show-query::before{content:"⌕";position:absolute;left:12px;top:50%;transform:translateY(-53%);font-size:20px;color:var(--faint);pointer-events:none}
+.show-query input,.show-filter select{width:100%;height:38px;border:1px solid var(--rule-2);border-radius:var(--r-sm);background:var(--paper-2);color:var(--ink);font-size:13px}
+.show-query input{padding:0 12px 0 34px}
+.show-query input::placeholder{color:var(--faint)}
+.show-filter{flex:0 1 148px;min-width:126px}
+.show-filter select{padding:0 30px 0 10px}
+.show-result{margin-left:auto;color:var(--faint);font-size:12px;font-variant-numeric:tabular-nums}
 
 /* ============ folders (reuse .show grid without poster) ============ */
 .row{
@@ -308,6 +322,18 @@ input[type=checkbox]:checked::after{
   padding:18px 0 14px;background:var(--paper);border-bottom:1px solid var(--rule);
 }
 #settingsGroups{max-width:880px}
+.theme-intro{font-size:13px;color:var(--muted);max-width:620px;margin:-4px 0 16px}
+.theme-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:28px}
+.theme-card{display:grid;grid-template-columns:88px minmax(0,1fr) auto;align-items:center;gap:12px;padding:12px;background:var(--paper-2);border:1px solid var(--rule);border-radius:var(--r);transition:border-color .16s var(--ease),background .16s var(--ease)}
+.theme-card.selected{border-color:var(--accent);background:var(--paper-3)}
+.theme-mini{height:52px;position:relative;display:flex;gap:4px;align-items:flex-end;padding:6px;background:#171310;overflow:hidden;border-radius:5px}
+.theme-mini i{width:11px;height:100%;background:#29221d}.theme-mini i:first-child{width:16px;background:#362b23}.theme-mini i:nth-child(2){flex:1;background:linear-gradient(#4b3d30 0 22%,#241f1b 22%)}.theme-mini i:nth-child(3){width:16px;background:#332a24}.theme-mini b{position:absolute;width:14px;height:4px;margin-left:25px;background:#caa66a}
+.theme-mini-editorial{background:#f4f1e9}.theme-mini-editorial i{background:#fff;border:1px solid #e7dfd2}.theme-mini-editorial i:first-child{background:#e7e1d6}.theme-mini-editorial b{background:#a8322a}
+.theme-mini-cards{background:linear-gradient(130deg,#dce6fa,#e9e3f8)}.theme-mini-cards i{border-radius:6px;background:#fff}.theme-mini-cards b{background:#7066d9;border-radius:4px}
+.theme-mini-midnight{background:#0d1724}.theme-mini-midnight i{background:#132638}.theme-mini-midnight i:first-child{background:#1c3042}.theme-mini-midnight b{background:#42c6c4}
+.theme-mini-atelier{background:#eee9df}.theme-mini-atelier i{background:#fbf8f1;border:1px solid #e2d7c9}.theme-mini-atelier i:first-child{background:#e8e0d4}.theme-mini-atelier b{background:#743b40}
+.theme-card-copy{display:flex;min-width:0;flex-direction:column;gap:3px}.theme-card-copy strong{font-size:13.5px;font-weight:600}.theme-card-copy span{font-size:11.5px;color:var(--faint);line-height:1.4}
+@media(max-width:720px){.theme-grid{grid-template-columns:1fr}.theme-card{grid-template-columns:70px minmax(0,1fr) auto;gap:10px}}
 .settings-bar h2{font-size:19px;font-weight:650;letter-spacing:-.012em}
 .settings-bar .tools{margin-left:auto;display:flex;gap:8px}
 
@@ -326,6 +352,40 @@ input[type=checkbox]:checked::after{
 .modal .fld input,.modal .fld select{height:36px}
 .modal .check{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);cursor:pointer}
 .modal-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
+/* ---------- TMDB 候选 / 季选择 ---------- */
+.tmdb-modal{width:min(760px,calc(100vw - 32px));max-height:88vh;overflow:auto;padding:18px 20px}
+.tmdb-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px}
+.tmdb-head .mx{position:static;flex:0 0 auto}
+.tmdb-head h3{font-size:16px;font-weight:650}
+.tmdb-head p{margin-top:3px;font-size:12px;color:var(--muted)}
+.tmdb-search{display:flex;gap:8px;margin-bottom:12px}
+.tmdb-search input{flex:1;min-width:0;height:38px;padding:0 12px;border:1px solid var(--rule-2);border-radius:var(--r-sm);background:var(--paper-3);color:var(--ink)}
+.tmdb-body{min-height:120px;display:flex;flex-direction:column;gap:9px}
+.tmdb-empty{padding:26px 12px;text-align:center;font-size:13px;color:var(--muted)}
+.tmdb-result{display:flex;gap:12px;width:100%;padding:10px;text-align:left;border:1px solid var(--rule);border-radius:var(--r);background:var(--paper-3);transition:border-color .16s var(--ease),background .16s var(--ease)}
+.tmdb-result:hover{border-color:var(--accent);background:var(--paper-4)}
+.tmdb-poster{width:56px;height:84px;flex:0 0 auto;object-fit:cover;border-radius:6px;background:var(--paper-4)}
+.tmdb-poster-ph{display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:700;color:var(--muted)}
+.tmdb-result-main{min-width:0;flex:1;display:flex;flex-direction:column;gap:5px}
+.tmdb-title-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tmdb-title-row strong{font-size:14px;line-height:1.35;font-weight:650}
+.tmdb-badge{padding:2px 6px;border-radius:999px;background:var(--accent-wash);color:var(--accent);font-size:10.5px;line-height:1.3}
+.tmdb-meta{font-size:12px;color:var(--muted);line-height:1.45}
+.tmdb-overview{font-size:12px;color:var(--muted);line-height:1.55;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.tmdb-pick-hint{font-size:11.5px;color:var(--accent);margin-top:auto}
+.tmdb-detail{display:flex;gap:14px;align-items:flex-start}
+.tmdb-detail .tmdb-poster{width:86px;height:129px}
+.tmdb-detail-main{min-width:0;flex:1}
+.tmdb-detail-main h4{font-size:18px;font-weight:650;line-height:1.3}
+.tmdb-seasons{display:flex;flex-direction:column;gap:8px;margin-top:14px}
+.tmdb-season-title{font-size:12px;color:var(--muted);margin-bottom:2px}
+.tmdb-season{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:11px 13px;text-align:left;border:1px solid var(--rule);border-radius:var(--r-sm);background:var(--paper-3);transition:border-color .16s var(--ease),background .16s var(--ease)}
+.tmdb-season:hover,.tmdb-season.on{border-color:var(--accent);background:var(--accent-wash)}
+.tmdb-season b{font-size:13.5px;font-weight:600}
+.tmdb-season small{font-size:11.5px;color:var(--muted);display:block;margin-top:2px}
+.tmdb-season .tmdb-season-arrow{color:var(--muted);font-size:16px}
+.tmdb-back{align-self:flex-start;padding:4px 0;color:var(--muted);font-size:12.5px}
+.tmdb-back:hover{color:var(--ink)}
 #toast{
   position:fixed;left:50%;bottom:28px;transform:translate(-50%,10px);z-index:500;
   max-width:min(560px,calc(100vw - 32px));padding:10px 16px;border-radius:var(--r);
@@ -415,11 +475,16 @@ input[type=checkbox]:checked::after{
   .show>.cd b{display:inline;font-size:15px}
   .show>.cd small{margin:0}
   .show>.acts{order:4;margin-left:auto}
+  .show-tools{gap:7px;margin-bottom:8px}
+  .show-query{flex:1 1 100%;}
+  .show-filter{flex:1 1 calc(50% - 4px);min-width:0}
+  .show-filter select,.show-query input{height:42px;font-size:14px}
+  .show-result{margin-left:auto}
   .row{grid-template-columns:minmax(0,1fr);gap:8px;padding:14px 0}
   .row .acts{justify-content:flex-start}
   .well{padding:16px}
   .form-row{display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:end}
-  .fld-name,.fld-url,.fld-submit{grid-column:1 / -1}
+  .fld-name,.fld-search,.fld-url,.fld-submit{grid-column:1 / -1}
   .fld-name,.fld-url,.fld-pwd,.fld-kind,.fld-int{flex:none;width:auto}
   .fld-auto{height:auto;padding:0;align-self:center}
   .fld-submit{height:42px;font-size:14px;margin-left:0}
@@ -443,9 +508,18 @@ input[type=checkbox]:checked::after{
   *,*::before,*::after{animation-duration:.001ms!important;transition-duration:.001ms!important}
   .reveal{opacity:1;transform:none}
 }
+/* Midnight Ops：紧凑运维台，用青色表达连接与进度，琥珀只标警告。 */
+body[data-theme="midnight"]{--paper:#0d1724;--paper-2:#132131;--paper-3:#192a3c;--paper-4:#20354a;--ink:#e8f0f5;--muted:#a4b5c3;--faint:#758a9d;--rule:rgba(164,198,218,.10);--rule-2:rgba(164,198,218,.18);--accent:#42c6c4;--accent-quiet:#2aa6aa;--accent-wash:rgba(66,198,196,.14);--ok:#73c7a0;--warn:#e2b55f;--bad:#e27d79}
+body[data-theme="midnight"] .bar{background:#101c2a}
+body[data-theme="midnight"] .now{border-bottom-color:rgba(66,198,196,.24)}
+body[data-theme="midnight"] .now-rail i{box-shadow:0 0 10px rgba(66,198,196,.3)}
+body[data-theme="midnight"] .show{padding-top:18px;padding-bottom:18px}
+body[data-theme="midnight"] .well{background:linear-gradient(135deg,#142638,#12202e)}
+body[data-theme="midnight"] .btn-main{color:#082122}
 </style>
+<link rel="stylesheet" href="/static/tmdb-picker.css">
 </head>
-<body>
+<body data-theme="{{ theme }}">
 
 <header class="bar">
   <div class="brand">
@@ -459,6 +533,7 @@ input[type=checkbox]:checked::after{
     <button class="tab" role="tab" aria-selected="false" data-tab="folders"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8.5 4.8L12 12.6 3.5 7.8 12 3z"/><path d="M3.5 12L12 16.8 20.5 12"/><path d="M3.5 16.2L12 21l8.5-4.8"/></svg>影视同步</button>
     <button class="tab" role="tab" aria-selected="false" data-tab="search"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>搜索</button>
     <button class="tab" role="tab" aria-selected="false" data-tab="logs"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 6.5h16M4 12h16M4 17.5h10"/></svg>日志</button>
+    <button class="tab" role="tab" aria-selected="false" data-tab="tasks"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M5 5h14v14H5zM8 9h8M8 12h8M8 15h5"/></svg>任务</button>
     <button class="tab" role="tab" aria-selected="false" data-tab="settings"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 8h9M17 8h3M4 16h4M12 16h8"/><circle cx="15" cy="8" r="2.2"/><circle cx="10" cy="16" r="2.2"/></svg>设置</button>
   </nav>
   <div class="bar-end">
@@ -484,8 +559,15 @@ input[type=checkbox]:checked::after{
           <button class="btn btn-ghost btn-sm" type="button" onclick="loadShows()">刷新</button>
         </div>
       </div>
+      <div class="show-tools" role="search" aria-label="筛选订阅">
+        <label class="show-query"><span class="sr-only">搜索订阅</span><input id="showQuery" type="search" placeholder="搜索剧名、路径或备注" autocomplete="off"></label>
+        <label class="show-filter"><span class="sr-only">订阅状态</span><select id="showFilter"><option value="all">全部状态</option><option value="enabled">启用中</option><option value="paused">已暂停</option><option value="error">同步失败</option><option value="auto">自动订阅</option></select></label>
+        <label class="show-filter"><span class="sr-only">排序方式</span><select id="showSort"><option value="default">默认顺序</option><option value="name">名称 A–Z</option><option value="recent">最近同步</option><option value="episodes">集数最多</option></select></label>
+        <span class="show-result" id="showResult" aria-live="polite"></span>
+      </div>
       <ul class="rows" id="showRows"></ul>
       <div class="empty" id="showEmpty" style="display:none"><b>还没有在追的剧</b>在下面的表单里贴一个网盘链接，或者去「搜索」找资源。</div>
+      <div class="empty" id="showNoMatch" style="display:none"><b>没有符合条件的订阅</b>试试调整关键词或筛选条件。</div>
     </section>
 
     <section class="well add" aria-labelledby="add-h">
@@ -498,8 +580,11 @@ input[type=checkbox]:checked::after{
         <div class="add-body">
           <div class="form">
             <div class="form-row">
-              <label class="fld fld-name"><span class="lbl">名称</span>
-                <input id="addName" placeholder="Emby 里显示的名字" autocomplete="off"></label>
+              <label class="fld fld-name"><span class="lbl">TMDB 名称 <em>必填 · 用于匹配 TMDB</em></span>
+                <span class="inline-match"><input id="addName" placeholder="例如：喜人奇妙夜" autocomplete="off" required aria-required="true" oninput="clearTmdbMatch('add')"><button class="btn btn-quiet btn-sm" type="button" onclick="matchTmdb('add')">匹配 TMDB</button></span>
+                <small id="addTmdbStatus" class="hint" aria-live="polite"></small></label>
+              <label class="fld fld-search"><span class="lbl">网盘搜索名称 <em>可选 · 留空使用 TMDB 名称</em></span>
+                <input id="addSearchKw" placeholder="例如：喜人奇妙夜" autocomplete="off"></label>
               <label class="fld fld-url"><span class="lbl">分享链接</span>
                 <input id="addUrl" placeholder="夸克 / 阿里 / 115 分享链接" autocomplete="off" inputmode="url"></label>
             </div>
@@ -507,14 +592,15 @@ input[type=checkbox]:checked::after{
               <label class="fld fld-pwd"><span class="lbl">提取码</span>
                 <input id="addPwd" placeholder="可选" autocomplete="off"></label>
               <label class="fld fld-kind"><span class="lbl">类型</span>
-                <select id="addKind"><option value="tv">剧集 / 综艺</option><option value="movie">电影</option></select></label>
+                <select id="addKind" onchange="clearTmdbMatch('add')"><option value="tv">剧集 / 综艺</option><option value="movie">电影</option></select></label>
               <label class="fld fld-int"><span class="lbl">同步间隔</span>
                 <span class="unit"><input id="addInterval" type="number" min="1" max="1440" value="10" inputmode="numeric"><span>分钟</span></span></label>
               <label class="fld fld-auto"><input type="checkbox" id="addAuto" onchange="toggleAuto()"><span>自动订阅</span></label>
+              <label class="fld fld-auto"><input type="checkbox" id="addSaveCloud"><span>转存到自己网盘</span></label>
               <button type="button" class="btn btn-main fld-submit" onclick="addShow()">添加</button>
             </div>
           </div>
-          <p class="hint">勾选「自动订阅」只需填名称：会去 PanSou 搜索最新可读的网盘资源自动加入，链接失效时自动换源。每部剧按自己的间隔静默追新，新集数出现后下一次同步即入库。</p>
+          <p class="hint">TMDB 名称必填，用于匹配 TMDB；网盘搜索名称可选，留空时按 TMDB 名称搜索网盘。勾选「自动订阅」会去 PanSou 搜索最新可读的网盘资源自动加入，链接失效时自动换源。勾选「转存到自己网盘」（仅夸克分享）会把视频转存到自己的夸克网盘再追剧；移除订阅配置时会保留网盘文件。每部剧按自己的间隔静默追新，新集数出现后下一次同步即入库。</p>
         </div>
       </details>
     </section>
@@ -522,15 +608,17 @@ input[type=checkbox]:checked::after{
 
   <section id="tab-folders" style="display:none">
     <div class="sec-head wrap-tools">
-      <h2 id="folder-h">影视同步</h2>
-      <span class="count">按 Alist 目录批量扫描并生成 strm</span>
+      <h2 id="folder-h">媒体来源管理</h2>
+      <span class="count">Alist 生成 STRM · 本地目录直接入 Emby（不改原视频）</span>
       <div class="tools">
-        <button class="btn btn-quiet btn-sm" type="button" onclick="createFolder()">新增目录</button>
+        <button class="btn btn-quiet btn-sm" type="button" onclick="createFolder()">新增来源</button>
+        <button class="btn btn-ghost btn-sm" type="button" onclick="syncFolders()">全部同步</button>
         <button class="btn btn-ghost btn-sm" type="button" onclick="loadFolders()">刷新</button>
       </div>
     </div>
+    <div class="well" id="folderConflicts" style="display:none"></div>
     <ul class="rows" id="folderRows"></ul>
-    <div class="empty" id="folderEmpty" style="display:none"><b>还没有同步目录</b>添加一个 Alist 目录，它会定时扫描新文件并生成 strm。</div>
+    <div class="empty" id="folderEmpty" style="display:none"><b>还没有媒体来源</b>新增一个 Alist 目录（生成 STRM）或本地目录（扫描真实视频、仅写 NFO 并通知 Emby 扫描）。</div>
   </section>
 
   <section id="tab-search" style="display:none">
@@ -558,7 +646,29 @@ input[type=checkbox]:checked::after{
     <ul class="rows" id="logRows"></ul>
   </section>
 
+  <section id="tab-tasks" style="display:none">
+    <div class="sec-head">
+      <h2>任务中心</h2><span class="count" id="taskSummary">读取中…</span>
+      <div class="tools"><button class="btn btn-ghost btn-sm" type="button" onclick="loadJobs()">刷新</button></div>
+    </div>
+    <ul class="rows" id="taskRows"></ul>
+    <div class="empty" id="taskEmpty" style="display:none"><b>暂无后台任务</b>同步任务会在这里显示状态与失败原因。</div>
+  </section>
+
   <section id="tab-settings" style="display:none">
+    <section class="theme-gallery">
+      <div class="sec-head"><h2>界面主题</h2><span class="count">选择工作空间</span></div>
+      <p class="theme-intro">五种工作方式共用同一份数据与操作。查看缩略预览后应用，当前设置和业务数据会保留。</p>
+      <div class="theme-grid">
+        {% for key, label in theme_labels.items() %}
+        <article class="theme-card {% if key == theme %}selected{% endif %}">
+          <div class="theme-mini theme-mini-{{ key }}"><i></i><i></i><i></i><b></b></div>
+          <div class="theme-card-copy"><strong>{{ label }}</strong><span>{% if key == 'classic' %}暖炭影院，横向剧集清单{% elif key == 'editorial' %}纸感档案，衬线刊头与台账{% elif key == 'cards' %}轻盈卡片，适合触屏浏览{% elif key == 'midnight' %}深海控制台，快速扫描任务状态{% else %}电影典藏，温润纸面与酒红标记{% endif %}</span></div>
+          <button class="btn btn-sm {% if key == theme %}btn-main{% else %}btn-quiet{% endif %}" data-apply-theme="{{ key }}">{% if key == theme %}当前主题{% else %}应用主题{% endif %}</button>
+        </article>
+        {% endfor %}
+      </div>
+    </section>
     <div class="settings-bar">
       <h2>设置</h2>
       <div class="tools">
@@ -591,8 +701,8 @@ input[type=checkbox]:checked::after{
 <div class="mask" id="editMask" role="dialog" aria-modal="true" aria-labelledby="edTitle">
   <div class="modal">
     <h3 id="edTitle">编辑追剧</h3>
-    <label class="fld"><span class="lbl">名称</span>
-      <input id="edName" placeholder="Emby 里显示的名字" autocomplete="off"></label>
+    <label class="fld"><span class="lbl">TMDB 名称 <em>必填 · 用于匹配 TMDB</em></span><span class="inline-match"><input id="edName" placeholder="例如：喜人奇妙夜" autocomplete="off" required aria-required="true" oninput="clearTmdbMatch('edit')"><button class="btn btn-quiet btn-sm" type="button" onclick="matchTmdb('edit')">匹配 TMDB</button></span><small id="edTmdbStatus" class="hint" aria-live="polite"></small></label>
+    <label class="fld"><span class="lbl">网盘搜索名称 <em>可选 · 留空使用 TMDB 名称</em></span><input id="edSearchKw" placeholder="例如：喜人奇妙夜" autocomplete="off"></label>
     <label class="check"><input type="checkbox" id="edAuto" onchange="editToggleAuto()"><span>自动订阅（只填名称，自动进优选换源）</span></label>
     <label class="check"><input type="checkbox" id="edTidy"><span>自动整理每集名称（按 TMDB 改名）</span></label>
     <label class="fld"><span class="lbl">网盘链接</span>
@@ -608,20 +718,60 @@ input[type=checkbox]:checked::after{
   </div>
 </div>
 
+<!-- TMDB 候选 / 季选择 -->
+<div class="mask" id="tmdbMask" role="dialog" aria-modal="true" aria-labelledby="tmdbPickTitle">
+  <div class="modal tmdb-modal">
+    <div class="tmdb-head">
+      <div><h3 id="tmdbPickTitle">匹配 TMDB</h3><p id="tmdbPickSub">先选择剧集，再选择要追的季</p></div>
+      <button class="mx" type="button" aria-label="关闭" onclick="tmdbPickerClose()">×</button>
+    </div>
+    <div class="tmdb-search">
+      <input id="tmdbPickKw" placeholder="输入剧名，例如：喜人奇妙夜" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();tmdbPickerSearch()}">
+      <button class="btn btn-main btn-sm" type="button" onclick="tmdbPickerSearch()">搜索</button>
+    </div>
+    <div id="tmdbPickBody" class="tmdb-body" aria-live="polite"></div>
+    <div id="tmdbPickFoot"></div>
+  </div>
+</div>
+
 <div class="mask" id="folderMask" role="dialog" aria-modal="true" aria-labelledby="fmTitle">
   <div class="modal">
-    <h3 id="fmTitle">新增同步目录</h3>
-    <label class="fld"><span class="lbl">Alist 目录</span>
-      <input id="fmAlist" placeholder="/每日更新/电影" autocomplete="off"></label>
-    <label class="fld"><span class="lbl">写入到（可选，默认同名）</span>
-      <input id="fmTarget" placeholder="/volume1/media/电影" autocomplete="off"></label>
-    <label class="fld"><span class="lbl">Emby 媒体库</span>
-      <input id="fmLib" placeholder="电影" autocomplete="off"></label>
+    <h3 id="fmTitle">新增媒体来源</h3>
+    <label class="fld"><span class="lbl">来源名称</span>
+      <input id="fmName" placeholder="如：本地电影 / Alist 电影" autocomplete="off"></label>
+    <label class="fld"><span class="lbl">来源类型</span>
+      <select id="fmType" onchange="onSourceTypeChange()">
+        <option value="alist">Alist（生成 STRM + NFO）</option>
+        <option value="local">本地目录 Local Directory（真实视频，direct）</option>
+      </select></label>
+    <label class="fld"><span class="lbl" id="fmRootLbl">Alist 目录</span>
+      <input id="fmRoot" placeholder="/每日更新/电影" autocomplete="off"></label>
+    <label class="fld"><span class="lbl">目标处理模式</span>
+      <select id="fmMode" disabled>
+        <option value="strm">strm（Alist → STRM）</option>
+        <option value="direct">direct（本地原视频不动，只写 sidecar NFO）</option>
+      </select></label>
+    <label class="fld"><span class="lbl">目标路径（应用侧，可选）</span>
+      <input id="fmTarget" placeholder="Alist：媒体库写入目录；本地：默认等于来源路径" autocomplete="off"></label>
+    <label class="fld"><span class="lbl">Emby 路径（Emby 容器内看到的路径）</span>
+      <input id="fmEmby" placeholder="如 /media/movies；本地来源必填，用于路径映射与刷新" autocomplete="off"></label>
+    <label class="fld"><span class="lbl">媒体类型 / Emby 媒体库</span>
+      <input id="fmLib" placeholder="电影 / 电视剧 / 综艺 / 动漫" autocomplete="off"></label>
+    <div id="fmlocalOpts">
+      <label class="check"><input type="checkbox" id="fmWriteNfo" checked><span>生成 sidecar NFO（movie.nfo / tvshow.nfo / season.nfo，不改动原视频）</span></label>
+      <label class="check"><input type="checkbox" id="fmFollow"><span>跟随符号链接（默认关闭；越界链接始终拒绝）</span></label>
+      <label class="fld"><span class="lbl">视频扩展名（留空继承全局，如 .mkv,.mp4）</span>
+        <input id="fmExt" placeholder="留空使用全局视频扩展名" autocomplete="off"></label>
+      <label class="fld"><span class="lbl">排除规则（逗号分隔，如 *.tmp,@eaDir）</span>
+        <input id="fmExclude" placeholder="支持通配符，匹配文件名或相对路径" autocomplete="off"></label>
+    </div>
     <label class="fld"><span class="lbl">同步间隔（分钟）</span>
       <input id="fmInterval" type="number" min="5" max="1440" inputmode="numeric"></label>
     <label class="check"><input type="checkbox" id="fmEnabled"><span>启用自动同步</span></label>
+    <p class="hint" id="fmTestMsg" style="margin:6px 0 0;white-space:pre-wrap"></p>
     <div class="modal-acts">
       <button class="btn btn-quiet" type="button" onclick="closeFolder()">取消</button>
+      <button class="btn btn-ghost" type="button" onclick="testFolderForm()">测试来源</button>
       <button class="btn btn-main" type="button" onclick="saveFolder()">保存</button>
     </div>
   </div>
@@ -683,6 +833,8 @@ input[type=checkbox]:checked::after{
 </div>
 
 <div id="toast" role="status" aria-live="polite"></div>
+<script src="/static/app-core.js"></script>
+<script src="/static/tmdb-picker.js"></script>
 <script>
 
 const PLAT = {quark:'夸克', aliyun:'阿里', '115':'115', baidu:'百度', unknown:'其它'};
@@ -791,8 +943,13 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   document.querySelectorAll('main > section').forEach(s => s.style.display = 'none');
   $('tab-' + t.dataset.tab).style.display = '';
   if (t.dataset.tab === 'logs') loadLogs();
+  if (t.dataset.tab === 'tasks') loadJobs();
   if (t.dataset.tab === 'folders') loadFolders();
   if (t.dataset.tab === 'settings') { loadSettings(); loadHealth(); }
+});
+document.getElementById('tab-settings').addEventListener('click', e => {
+  const button = e.target.closest('[data-apply-theme]');
+  if (button) Chase.switchTheme(button.dataset.applyTheme).catch(err => toast(err.message, true));
 });
 
 /* ---------- 状态 ---------- */
@@ -813,12 +970,43 @@ async function loadStatus(){
 
 /* ---------- 追剧列表 ---------- */
 let firstPaint = true;
+let showControlsBound = false;
 async function loadShows(){
   const d = await api('/api/shows');
   const list = d.shows || [];
   window.__shows = list;
-  $('showCount').textContent = list.length ? list.length + ' 部' : '';
-  $('showRows').innerHTML = list.map((s, i) => {
+  bindShowControls();
+  renderShows();
+  updateNow(list);
+  loadStatus();
+}
+
+function bindShowControls(){
+  if (showControlsBound) return;
+  showControlsBound = true;
+  ['showQuery', 'showFilter', 'showSort'].forEach(id => $(id).addEventListener(id === 'showQuery' ? 'input' : 'change', renderShows));
+  $('showQuery').addEventListener('keydown', e => { if (e.key === 'Escape') { e.currentTarget.value = ''; renderShows(); } });
+}
+
+function renderShows(){
+  const all = window.__shows || [];
+  const query = ($('showQuery').value || '').trim().toLocaleLowerCase();
+  const filter = $('showFilter').value;
+  const sort = $('showSort').value;
+  let list = all.filter(s => {
+    const failed = String(s.last_msg || '').startsWith('失败');
+    if (filter === 'enabled' && !s.enabled) return false;
+    if (filter === 'paused' && s.enabled) return false;
+    if (filter === 'error' && !failed) return false;
+    if (filter === 'auto' && !s.auto) return false;
+     return !query || [s.name, s.search_kw, s.tmdb_name, s.mount_path, s.last_msg, s.platform].some(v => String(v || '').toLocaleLowerCase().includes(query));
+  });
+  if (sort === 'name') list.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN'));
+  else if (sort === 'recent') list.sort((a, b) => String(b.last_sync || '').localeCompare(String(a.last_sync || '')));
+  else if (sort === 'episodes') list.sort((a, b) => (Number(b.ep_count) || 0) - (Number(a.ep_count) || 0));
+  $('showCount').textContent = all.length ? all.length + ' 部' : '';
+  $('showResult').textContent = list.length === all.length ? '' : '显示 ' + list.length + ' / ' + all.length;
+   $('showRows').innerHTML = list.map((s, i) => {
     const c = countdown(s);
     const state = !s.enabled ? '<span class="state state-off">暂停</span>'
       : !s.last_sync ? '<span class="state state-off">待同步</span>'
@@ -831,11 +1019,14 @@ async function loadShows(){
       + posterHtml(s)
       + '<div class="main show-main"><div class="titleline"><h3>' + esc(s.name) + '</h3>'
       + (s.auto ? '<span class="tag tag-auto">自动</span>' : '')
+      + (s.save_cloud ? '<span class="tag">转存</span>' : '')
       + '<span class="tag">' + (PLAT[s.platform] || esc(s.platform || '其它')) + '</span>'
       + (s.tmdb_id ? '<span class="tag tag-tmdb" title="' + esc(s.tmdb_name || '') + '">TMDB</span>' : '')
       + state
       + '<span class="eps"><b>' + (s.ep_count || 0) + '</b> 集</span></div>'
-      + '<p class="meta"><span class="path" title="' + esc(s.mount_path) + '">' + esc(s.mount_path) + '</span>'
+       + '<p class="meta"><span class="path" title="' + esc(s.mount_path) + '">' + esc(s.mount_path) + '</span>'
+       + (s.search_kw && s.search_kw !== s.name ? '<span>网盘：' + esc(s.search_kw) + '</span>' : '')
+       + (s.tmdb_name ? '<span>TMDB：' + esc(s.tmdb_name) + '</span>' : '<span>TMDB：待匹配</span>')
       + '<span>每 ' + (s.interval_min || 10) + ' 分钟</span>'
       + (s.last_sync ? '<span>上次 ' + esc(String(s.last_sync).slice(11, 16)) + '</span>' : '')
       + link + '</p>'
@@ -844,23 +1035,22 @@ async function loadShows(){
       + '<div class="cd num" data-state="' + c.state + '"><b>' + esc(c.text) + '</b>' + (c.sub ? '<small>' + esc(c.sub) + '</small>' : '') + '</div>'
       + '<div class="acts">'
       + '<button class="btn btn-sm ' + (c.state === 'due' ? 'btn-main' : 'btn-quiet') + '" onclick="syncOne(' + s.id + ')">同步</button>'
+      + '<button class="btn btn-sm btn-quiet" onclick="editShow(' + s.id + ')">编辑</button>'
+      + '<button class="btn btn-sm btn-quiet" onclick="toggle(' + s.id + ')">' + (s.enabled ? '暂停' : '恢复') + '</button>'
       + '<details class="more"><summary class="btn btn-sm btn-quiet btn-icon" aria-label="更多操作">⋯</summary>'
       + '<div class="menu">'
       + '<button onclick="openBind(' + s.id + ')">手动绑定</button>'
-      + '<button onclick="editShow(' + s.id + ')">编辑剧集</button>'
       + '<button onclick="editInterval(' + s.id + ',' + (s.interval_min || 10) + ')">改同步间隔</button>'
       + '<button onclick="tidyShow(' + s.id + ')">整理集名</button>'
       + (s.auto ? '<button onclick="renew(' + s.id + ')">重新换源</button>' : '')
-      + '<button onclick="toggle(' + s.id + ')">' + (s.enabled ? '暂停追新' : '恢复追新') + '</button>'
       + '<button class="danger" onclick="delShow(' + s.id + ', \'' + esc(s.name).replace(/'/g, '') + '\')">删除</button>'
       + '</div></details></div></li>';
-  }).join('');
-  $('showEmpty').style.display = list.length ? 'none' : '';
-  updateNow(list);
+   }).join('');
+  $('showEmpty').style.display = all.length ? 'none' : '';
+  $('showNoMatch').style.display = all.length && !list.length ? '' : 'none';
   requestAnimationFrame(() => {
     document.querySelectorAll('#showRows .show').forEach(el => el.classList.add('in'));
   });
-  loadStatus();
 }
 
 /* ---------- 添加 / 编辑 ---------- */
@@ -872,22 +1062,48 @@ function toggleAuto(){
 }
 
 async function addShow(){
-  const name = $('addName').value.trim();
+  const tmdb_name = $('addName').value.trim();
+  const search_kw = $('addSearchKw').value.trim();
+  const name = tmdb_name;
   const url = $('addUrl').value.trim();
   const pwd = $('addPwd').value.trim();
   const kind = $('addKind').value;
   const auto = $('addAuto').checked;
-  if (!name) return toast('先填一个名称', true);
-  if (!auto && !url) return toast('名称和分享链接都要填', true);
+  const save_cloud = $('addSaveCloud').checked;
+  const tmdb = ChaseTmdbPicker.payload($('addTmdbStatus'));
+  if (!name) return toast('TMDB 名称不能为空', true);
+  if (!auto && !url) return toast('TMDB 名称和分享链接都要填', true);
   try {
     await api('/api/shows', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({name, url, pwd, kind, auto,
+        body: JSON.stringify({name, search_kw, tmdb_name, tmdb_id: tmdb.tmdb_id, tmdb_season: tmdb.tmdb_season, tmdb_seasons: tmdb.tmdb_seasons, tmdb_episodes: tmdb.tmdb_episodes, url, pwd, kind, auto, save_cloud,
         interval_min: parseInt($('addInterval').value, 10) || 10})});
-    $('addName').value = ''; $('addUrl').value = ''; $('addPwd').value = '';
+     $('addName').value = ''; $('addSearchKw').value = ''; clearTmdbMatch('add'); $('addUrl').value = ''; $('addPwd').value = '';
     toast('已加入，正在挂载并生成 strm…');
     loadShows();
   } catch (e) { toast(e.message, true); }
 }
+
+const tmdbPicker = ChaseTmdbPicker.create({
+  api: api,
+  toast: toast,
+  openModal: () => openMask('tmdbMask', 'tmdbPickKw'),
+  closeModal: () => closeMask('tmdbMask'),
+  getKind: prefix => prefix === 'add' ? $('addKind').value
+    : (((window.__shows || []).find(x => x.id === editingId) || {}).kind || 'tv')
+});
+function matchTmdb(prefix){
+  const input = $(prefix === 'edit' ? 'edName' : 'addName');
+  const q = input ? input.value.trim() : '';
+  if (!q) return toast('先填一个标题再匹配', true);
+  const kind = prefix === 'add' ? $('addKind').value
+    : (((window.__shows || []).find(x => x.id === editingId) || {}).kind || 'tv');
+  tmdbPicker.openMatch(prefix, q, kind);
+}
+function tmdbPickerSearch(){ tmdbPicker.search(); }
+function tmdbPickerBack(){ tmdbPicker.back(); }
+function tmdbPickerOpen(id){ tmdbPicker.openSeries(id); }
+function tmdbPickerClose(){ tmdbPicker.close(); }
+function clearTmdbMatch(prefix){ tmdbPicker.clear(prefix); }
 
 function linkLabel(u){
   try {
@@ -922,7 +1138,7 @@ function editInterval(id, cur){
 }
 
 function delShow(id, name){
-  if (!confirm('彻底删除「' + name + '」？将同时移除 Alist 挂载、Emby 剧集条目和磁盘上的 strm 文件，不可恢复。')) return;
+  if (!confirm('移除订阅「' + name + '」？只删除追剧助手中的配置，Emby 媒体、STRM 文件、Alist 挂载和网盘文件都会保留。')) return;
   api('/api/shows/' + id, {method:'DELETE'})
     .then(() => { toast('已删除'); loadShows(); })
     .catch(e => toast(e.message, true));
@@ -935,6 +1151,8 @@ function editShow(id){
   editingId = id;
   $('edTitle').textContent = s.name;
   $('edName').value = s.name || '';
+  $('edSearchKw').value = s.search_kw || '';
+  ChaseTmdbPicker.applyStatusFromShow($('edTmdbStatus'), s);
   $('edAuto').checked = !!s.auto;
   $('edTidy').checked = !!s.tidy;
   $('edUrl').value = '';
@@ -958,53 +1176,115 @@ async function tidyShow(id){
 async function saveEdit(){
   if (!editingId) return;
   const s = (window.__shows || []).find(x => x.id === editingId) || {};
-  const name = $('edName').value.trim();
+  const tmdb_name = $('edName').value.trim();
+  const search_kw = $('edSearchKw').value.trim();
+  const name = tmdb_name;
+  const tmdb = ChaseTmdbPicker.payload($('edTmdbStatus'));
   const auto = $('edAuto').checked;
   const rawUrl = $('edUrl').value.trim();
   const url = (rawUrl && rawUrl !== (s.share_url || '')) ? rawUrl : '';
   const pwd = $('edPwd').value.trim();
   const interval_min = parseInt($('edInterval').value, 10) || 10;
   const tidy = $('edTidy').checked;
-  if (!name) return toast('名称不能为空', true);
+  if (!name) return toast('TMDB 名称不能为空', true);
   if (!auto && !s.share_url && !url) return toast('手动模式需要网盘链接', true);
   try {
     await api('/api/shows/' + editingId + '/edit', {method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({name, auto, url, pwd, interval_min, tidy})});
+      body: JSON.stringify({name, search_kw, tmdb_name, tmdb_id: tmdb.tmdb_id, tmdb_season: tmdb.tmdb_season, tmdb_seasons: tmdb.tmdb_seasons, tmdb_episodes: tmdb.tmdb_episodes, auto, url, pwd, interval_min, tidy})});
     toast('已保存，正在按新设置同步');
     closeEdit();
     loadShows();
   } catch (e) { toast(e.message, true); }
 }
 
-/* ---------- 影视同步目录 ---------- */
+/* ---------- 媒体来源管理 ---------- */
+function srcTypeLabel(t){ return t === 'local' ? '本地目录' : 'Alist'; }
+function srcStatusText(f){
+  if (!f.last_status) return '未同步';
+  const map = {completed:'完成', empty:'空目录', partial:'扫描不完整', completed_with_errors:'完成（有错误）', failed:'失败', cancelled:'已取消'};
+  return map[f.last_status] || f.last_status;
+}
+function testResultText(d){
+  if (!d) return '测试失败';
+  let lines = [d.ok ? '✓ ' : '✗ ', d.msg || ''];
+  if (d.source_type === 'local') {
+    lines.push('目录存在: ' + (d.exists ? '是' : '否') + '，可读: ' + (d.readable ? '是' : '否') + '，可写: ' + (d.writable ? '是' : '否'));
+    lines.push('视频文件: ' + (d.video_count || 0) + ' 个，失败目录: ' + ((d.failed_dirs || []).length) + ' 个');
+  }
+  if (d.emby) lines.push('Emby: ' + (d.emby.ok ? '✓ ' : '✗ ') + (d.emby.msg || ''));
+  return lines.join('\n');
+}
+function previewText(d){
+  if (!d || !d.ok) return (d && d.msg) || '预览失败';
+  const sc = d.scan || {};
+  let lines = [
+    '预扫描 / 试运行（不会写入、覆盖、删除任何文件，也不更新快照）',
+    '来源: ' + d.source.name + '（' + srcTypeLabel(d.source.source_type) + '）',
+    '扫描: 目录 ' + (sc.scanned_dirs || 0) + ' 个 / 文件 ' + d.total + ' 个 / 完整=' + (d.complete ? '是' : '否'),
+    '增量: 新增 ' + d.new + ' / 变更 ' + d.changed + ' / 缺失 ' + d.missing,
+    '解析条目: ' + d.entries + '，无法识别集数: ' + (d.unresolved || 0) + '，同来源重复: ' + (d.duplicates || 0),
+    '可能未匹配: ' + (d.unmatched_count || 0) + (d.unmatched && d.unmatched.length ? '（' + d.unmatched.slice(0,5).join('、') + '）' : ''),
+    '将生成: ' + (d.will_generate_strm || 0) + ' 个 STRM / ' + (d.will_generate_nfo || 0) + ' 个 NFO',
+    '不会复制、移动、重命名或删除任何原始视频；不会自动删除其他来源的文件'
+  ];
+  if (sc.failed_dirs && sc.failed_dirs.length) lines.push('失败目录: ' + sc.failed_dirs.slice(0,3).join('; '));
+  if (sc.errors && sc.errors.length) lines.push('扫描错误: ' + sc.errors.slice(0,3).join('; '));
+  return lines.join('\n');
+}
 async function loadFolders(){
   try {
-    const d = await api('/api/folders');
-    const rows = d.folders || [];
+    const d = await api('/api/sources');
+    const rows = d.sources || [];
     window.__folders = rows;
+    const cf = $('folderConflicts');
+    if (cf) {
+      const cs = d.conflicts || [];
+      cf.style.display = cs.length ? '' : 'none';
+      cf.innerHTML = cs.length ? '<b>来源冲突提示</b>' + cs.map(c => `<div class="note">${esc(c.a.name)}（${esc(c.a.source_type)}） ↔ ${esc(c.b.name)}（${esc(c.b.source_type)}）：${esc(c.msg || '路径重叠')}</div>`).join('') : '';
+    }
     $('folderRows').innerHTML = rows.map(f => {
       const on = !!f.enabled;
+      const type = f.source_type || 'alist';
+      const targetInfo = type === 'local'
+        ? `Emby ${esc(f.emby_path || '未配置')}`
+        : `写入 ${esc(f.target_path || '')}`;
+      const completeTag = f.last_complete === false
+        ? '<span class="state state-off">上次扫描不完整，未更新快照</span>'
+        : (f.last_complete === true ? '<span class="state state-ok">上次扫描完整</span>' : '');
       return `<li class="row">
         <div class="main">
           <div class="titleline">
-            <h3>${esc(f.alist_path)}</h3>
+            <h3>${esc(f.name || f.source_root || '')}</h3>
+            <span class="tag">${srcTypeLabel(type)}</span>
             <span class="tag">${esc(f.library || '未指定库')}</span>
             <span class="state ${on ? 'state-ok' : 'state-off'}">${on ? '启用' : '停用'}</span>
+            ${completeTag}
           </div>
           <p class="meta">
+            <span>${type === 'local' ? '来源' : 'Alist'} ${esc(f.source_root || '')}</span>
+            <span>${targetInfo}</span>
             <span>每 ${f.interval_min || 0} 分钟</span>
             <span>上次 ${esc(f.last_sync || '--')}</span>
             <span>下次 ${esc(f.next_sync || '--')}</span>
-            <span class="ok">本次 +${f.last_new || 0}</span>
+          </p>
+          <p class="meta">
+            <span>状态 ${esc(srcStatusText(f))}</span>
+            <span>文件 ${f.last_total || 0}</span>
+            <span class="ok">新增 +${f.last_new || 0}</span>
+            <span>变更 ${f.last_changed || 0}</span>
+            <span>错误 ${f.last_errors || 0}</span>
           </p>
           ${f.last_msg ? `<p class="note" title="${esc(f.last_msg)}">${esc(f.last_msg)}</p>` : ''}
         </div>
         <div class="acts">
           <button class="btn btn-sm btn-quiet" onclick="syncFolder(${f.id})">同步</button>
+          <button class="btn btn-sm btn-quiet" onclick="previewFolder(${f.id})">预览</button>
           <button class="btn btn-sm btn-quiet" onclick="editFolder(${f.id})">编辑</button>
           <details class="more"><summary class="btn btn-sm btn-quiet" aria-label="更多操作">更多</summary>
             <div class="menu">
+              <button onclick="syncFolder(${f.id}, true)">强制全量同步</button>
+              <button onclick="testFolder(${f.id})">测试来源</button>
               <button onclick="editFolderInterval(${f.id},${f.interval_min || 0})">改间隔</button>
               <button onclick="toggleFolder(${f.id},${f.enabled ? 0 : 1})">${on ? '停用' : '启用'}</button>
               <button class="danger" onclick="deleteFolder(${f.id})">删除</button>
@@ -1014,21 +1294,29 @@ async function loadFolders(){
       </li>`;
     }).join('');
     $('folderEmpty').style.display = rows.length ? 'none' : '';
-    setStatus(d.running ? '影视同步中…' : '空闲', !!d.running);
+    setStatus(d.running ? '媒体来源同步中…' : '空闲', !!d.running);
   } catch (e) {}
 }
 
-async function syncFolder(id){
-  const r = await api('/api/folders/' + id + '/sync', {method: 'POST'});
-  if (r && r.ok) toast('已开始同步');
+async function syncFolder(id, forced){
+  try {
+    const opts = {method: 'POST', headers: {'Content-Type': 'application/json'}};
+    if (forced) opts.body = JSON.stringify({forced: true});
+    const r = await api('/api/sources/' + id + '/sync', opts);
+    toast(r && r.dedup ? '该来源已有任务在进行中' : (forced ? '已开始强制全量同步' : '已开始同步'));
+    loadFolders();
+  } catch (e) { toast(e.message, true); }
 }
 async function syncFolders(){
-  const r = await api('/api/folders/sync', {method: 'POST'});
-  toast(r && r.ok ? '已开始同步全部目录' : (r && r.msg) || '启动失败');
+  try {
+    const r = await api('/api/sources/sync', {method: 'POST'});
+    toast(r && r.ok ? '已开始同步全部启用来源' : (r && r.msg) || '启动失败');
+    loadFolders();
+  } catch (e) { toast(e.message, true); }
 }
 async function toggleFolder(id, enabled){
   try {
-    await api('/api/folders/' + id + '/toggle',
+    await api('/api/sources/' + id + '/toggle',
       {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({enabled: !!enabled})});
     toast(enabled ? '已启用' : '已停用');
     loadFolders();
@@ -1038,42 +1326,105 @@ async function editFolderInterval(id, cur){
   const v = prompt('同步间隔（分钟，5–1440）', cur || 120);
   if (v === null) return;
   try {
-    const r = await api('/api/folders/' + id + '/interval',
+    const r = await api('/api/sources/' + id + '/interval',
       {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({interval_min: Number(v)})});
     if (r && r.ok) loadFolders(); else toast((r && r.msg) || '间隔无效', true);
   } catch (e) { toast(e.message, true); }
 }
+async function previewFolder(id){
+  try {
+    toast('预扫描中…');
+    const d = await api('/api/sources/' + id + '/preview', {method: 'POST'});
+    window.__lastPreview = d;
+    alert(previewText(d));
+  } catch (e) { toast('预览失败: ' + e.message, true); }
+}
+async function testFolder(id){
+  try {
+    const d = await api('/api/sources/' + id + '/test', {method: 'POST'});
+    alert(testResultText(d));
+  } catch (e) { toast('测试失败: ' + e.message, true); }
+}
 
 let fmId = null;
+function onSourceTypeChange(){
+  const type = $('fmType').value;
+  const local = type === 'local';
+  $('fmMode').value = local ? 'direct' : 'strm';
+  $('fmRootLbl').textContent = local ? '本地目录（容器内绝对路径）' : 'Alist 目录';
+  $('fmRoot').placeholder = local ? '/sources/movies' : '/每日更新/电影';
+  $('fmlocalOpts').style.display = local ? '' : 'none';
+  $('fmEmby').placeholder = local ? '必填：Emby 容器内看到的路径，如 /media/movies' : '留空默认等于目标路径';
+}
 function createFolder(){
   fmId = null;
-  $('fmTitle').textContent = '新增同步目录';
-  $('fmAlist').value = ''; $('fmTarget').value = ''; $('fmLib').value = '';
-  $('fmInterval').value = 120; $('fmEnabled').checked = true;
-  openMask('folderMask', 'fmAlist');
+  $('fmTitle').textContent = '新增媒体来源';
+  $('fmName').value = ''; $('fmType').value = 'alist';
+  $('fmRoot').value = ''; $('fmTarget').value = ''; $('fmEmby').value = '';
+  $('fmLib').value = ''; $('fmInterval').value = 120; $('fmEnabled').checked = true;
+  $('fmWriteNfo').checked = true; $('fmFollow').checked = false;
+  $('fmExt').value = ''; $('fmExclude').value = '';
+  $('fmTestMsg').textContent = '';
+  onSourceTypeChange();
+  openMask('folderMask', 'fmName');
 }
 function editFolder(id){
   const f = (window.__folders || []).find(x => x.id === id);
   if (!f) return toast('数据还没加载好，稍后重试', true);
   fmId = id;
-  $('fmTitle').textContent = '编辑「' + (f.alist_path || '') + '」';
-  $('fmAlist').value = f.alist_path || '';
+  $('fmTitle').textContent = '编辑「' + (f.name || f.source_root || '') + '」';
+  $('fmName').value = f.name || '';
+  $('fmType').value = f.source_type || 'alist';
+  $('fmType').disabled = true;
+  $('fmRoot').value = f.source_root || '';
+  $('fmMode').value = (f.target_mode === 'direct') ? 'direct' : 'strm';
   $('fmTarget').value = f.target_path || '';
+  $('fmEmby').value = f.emby_path || '';
   $('fmLib').value = f.library || '';
   $('fmInterval').value = f.interval_min || 120;
   $('fmEnabled').checked = !!f.enabled;
-  openMask('folderMask', 'fmAlist');
+  $('fmWriteNfo').checked = f.write_nfo === undefined ? true : !!f.write_nfo;
+  $('fmFollow').checked = !!f.follow_symlinks;
+  $('fmExt').value = f.include_ext || '';
+  $('fmExclude').value = f.exclude_patterns || '';
+  $('fmTestMsg').textContent = '';
+  onSourceTypeChange();
+  openMask('folderMask', 'fmName');
 }
-function closeFolder(){ closeMask('folderMask'); fmId = null; }
-async function saveFolder(){
-  const body = {
-    alist_path: $('fmAlist').value.trim(),
+function closeFolder(){ closeMask('folderMask'); fmId = null; $('fmType').disabled = false; }
+function collectFolderBody(){
+  const type = $('fmType').value;
+  return {
+    name: $('fmName').value.trim(),
+    source_type: type,
+    source_root: $('fmRoot').value.trim(),
+    target_mode: type === 'local' ? 'direct' : 'strm',
     target_path: $('fmTarget').value.trim(),
+    emby_path: $('fmEmby').value.trim(),
     library: $('fmLib').value.trim(),
     interval_min: Number($('fmInterval').value || 120),
-    enabled: $('fmEnabled').checked
+    enabled: $('fmEnabled').checked,
+    write_nfo: $('fmWriteNfo').checked,
+    follow_symlinks: $('fmFollow').checked,
+    include_ext: $('fmExt').value.trim(),
+    exclude_patterns: $('fmExclude').value.trim()
   };
-  const url = fmId ? '/api/folders/' + fmId : '/api/folders/create';
+}
+async function testFolderForm(){
+  const body = collectFolderBody();
+  $('fmTestMsg').textContent = '测试中…';
+  try {
+    const d = await api('/api/sources/test', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    $('fmTestMsg').textContent = testResultText(d);
+    toast(d && d.ok ? '来源可用' : (d && d.msg) || '测试失败', !(d && d.ok));
+  } catch (e) {
+    $('fmTestMsg').textContent = '测试失败: ' + e.message;
+    toast('测试失败: ' + e.message, true);
+  }
+}
+async function saveFolder(){
+  const body = collectFolderBody();
+  const url = fmId ? '/api/sources/' + fmId : '/api/sources/create';
   try {
     const r = await api(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
     if (r && r.ok) { toast(fmId ? '已保存' : '已新增'); closeFolder(); loadFolders(); }
@@ -1082,9 +1433,9 @@ async function saveFolder(){
 }
 async function deleteFolder(id){
   const f = (window.__folders || []).find(x => x.id === id);
-  if (!confirm('删除同步目录配置「' + ((f && f.alist_path) || id) + '」？\n已生成的媒体文件会保留。')) return;
+  if (!confirm('删除来源配置「' + ((f && f.name) || id) + '」？\n不会删除任何已生成的媒体文件或原始视频。')) return;
   try {
-    const r = await api('/api/folders/' + id + '/delete', {method: 'POST'});
+    const r = await api('/api/sources/' + id + '/delete', {method: 'POST'});
     if (r && r.ok) { toast('已删除'); loadFolders(); } else toast((r && r.msg) || '删除失败', true);
   } catch (e) { toast('删除失败: ' + e.message, true); }
 }
@@ -1140,7 +1491,7 @@ function renderSearch(d){
 
 function prefill(note, url, pwd){
   document.querySelector('.tab[data-tab="shows"]').click();
-  $('addName').value = (note || '').slice(0, 40);
+  $('addSearchKw').value = (note || '').slice(0, 40);
   $('addUrl').value = url;
   $('addPwd').value = pwd || '';
   $('addName').focus();
@@ -1155,6 +1506,27 @@ async function loadLogs(){
     ).join('') || '<li class="empty">还没有日志</li>';
   } catch (e) {}
 }
+
+/* ---------- 任务中心 ---------- */
+const JOB_LABELS = {queued:'排队中', running:'执行中', succeeded:'已完成', failed:'失败', interrupted:'中断', cancelled:'已取消'};
+async function loadJobs(){
+  try {
+    const d = await api('/api/jobs?limit=100');
+    const counts = d.counts || {}, jobs = d.jobs || [];
+    $('taskSummary').textContent = (d.enabled ? '并发 ' + (d.max_workers || '—') : '任务中心未启用')
+      + ' · 运行 ' + (counts.running || 0) + ' · 排队 ' + (counts.queued || 0) + ' · 近期 ' + jobs.length;
+    $('taskRows').innerHTML = jobs.length ? jobs.map((j, i) => {
+      let p = {}; try { p = JSON.parse(j.progress || '{}'); } catch (e) {}
+      const ratio = Number(p.total) > 0 ? ' · ' + Number(p.current || 0) + ' / ' + Number(p.total) : '';
+      const action = j.status === 'queued' || j.status === 'running'
+        ? `<button class="btn btn-ghost btn-sm" onclick="cancelJob(${Number(j.id)})">取消</button>`
+        : (j.status === 'failed' || j.status === 'interrupted' ? `<button class="btn btn-ghost btn-sm" onclick="retryJob(${Number(j.id)})">重试</button>` : '');
+      return `<li class="row"><div class="row-main"><strong>${esc(j.kind || '后台任务')}</strong><small>${esc(j.message || j.error || '')}</small></div><span class="row-meta">${esc(JOB_LABELS[j.status] || j.status || '未知')}${esc(ratio)}<small>${esc(j.created_at || '—')}</small></span>${action}</li>`;
+    }).join('') : '<li class="empty">' + (d.enabled ? '暂无任务记录。' : '任务中心尚未启用。') + '</li>';
+  } catch (e) { toast('加载任务失败: ' + e.message, true); }
+}
+async function cancelJob(id){ try { await api('/api/jobs/' + id + '/cancel', {method:'POST'}); toast('已请求取消任务'); await loadJobs(); } catch(e){ toast(e.message, true); } }
+async function retryJob(id){ try { await api('/api/jobs/' + id + '/retry', {method:'POST'}); toast('已重新排队'); await loadJobs(); } catch(e){ toast(e.message, true); } }
 
 /* ---------- 设置 ---------- */
 let _settingsGroups = [];
@@ -1645,8 +2017,10 @@ if (window.matchMedia('(max-width:760px)').matches) {
   const d = $('addDetails');
   if (d) d.open = false;
 }
+if (window.Chase && Chase.bindMenuDismiss) Chase.bindMenuDismiss();
 loadShows();
 loadHealth();
+loadJobs();
 /* 每秒只更新数字，不重绘列表 */
 setInterval(() => {
   const list = window.__shows || [];
@@ -1668,6 +2042,9 @@ setInterval(() => {
   loadShows();
   if ($('tab-folders').style.display !== 'none') loadFolders();
 }, 10000);
+setInterval(() => {
+  if (document.visibilityState !== 'hidden') loadJobs();
+}, 5000);
 
 </script>
 </body>

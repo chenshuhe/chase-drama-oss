@@ -158,7 +158,9 @@ def tidy_show(show, root, log=print):
     try:
         name = show["name"]
         show_dir = f"{root}/{naming.sanitize(name)}"
-        rc, out, err = core.exec_script(f"find {_q(show_dir)} -name '*.strm' -print", timeout=120)
+        rc, out, err = core.exec_script(
+            f"find {_q(show_dir)} -path {_q(show_dir + '/.trash')} -prune -o "
+            f"-name '*.strm' -print", timeout=120)
         if rc != 0:
             raise RuntimeError(f"读取目录失败: {(err or out)[:200]}")
         files = [ln for ln in out.splitlines() if ln.strip().endswith(".strm")]

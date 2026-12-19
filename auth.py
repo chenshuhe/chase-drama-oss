@@ -20,6 +20,13 @@ from flask import jsonify, redirect, render_template, request, session
 
 import settings
 
+THEME_IDS = {"classic", "editorial", "cards", "midnight", "atelier"}
+
+
+def _current_theme():
+    theme = (settings.get("UI_THEME") or "classic").strip().lower()
+    return theme if theme in THEME_IDS else "classic"
+
 PUBLIC_PREFIXES = ("/static/",)
 PUBLIC_PATHS = ("/login", "/logout", "/health", "/favicon.ico", "/api/auth/state")
 
@@ -191,7 +198,7 @@ def init_app(app):
             allowed, wait = _rate_allowed(ip)
             if not allowed:
                 err = "登录尝试过于频繁，请 %d 秒后再试" % wait
-                resp = app.make_response(render_template("login.html", error=err))
+                resp = app.make_response(render_template("login.html", error=err, theme=_current_theme()))
                 resp.status_code = 429
                 resp.headers["Retry-After"] = str(wait)
                 return resp
@@ -215,11 +222,11 @@ def init_app(app):
             if n >= MAX_FAILS:
                 _, wait = _rate_allowed(ip)
                 err = "登录尝试过于频繁，请 %d 秒后再试" % wait
-                resp = app.make_response(render_template("login.html", error=err))
+                resp = app.make_response(render_template("login.html", error=err, theme=_current_theme()))
                 resp.status_code = 429
                 resp.headers["Retry-After"] = str(wait)
                 return resp
-        return render_template("login.html", error=err)
+        return render_template("login.html", error=err, theme=_current_theme())
 
     @app.route("/logout")
     def logout_view():

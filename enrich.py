@@ -94,7 +94,8 @@ def adopt_sibling(meta, uid, sid, want):
     return False
 
 
-def enrich_one(meta, uid, s, with_episodes=False, tmdb_id=None):
+def enrich_one(meta, uid, s, with_episodes=False, tmdb_id=None, season=None,
+               seasons=None, episodes=None):
     """处理单个剧集，返回 (ok, n_eps, tmdb_id, want)。"""
     sid, name = s.get("Id"), s.get("Name") or ""
     want = clean_name(name)
@@ -138,12 +139,54 @@ def enrich_one(meta, uid, s, with_episodes=False, tmdb_id=None):
         meta.upload_image(sid, "Backdrop", fanart)
     n = 0
     if with_episodes:
-        seasons = [x.get("season_number") for x in (tv.get("seasons") or []) if x.get("season_number")]
+        selected = seasons is not None or episodes is not None
+        if selected:
+            full = set()
+            for value in seasons or []:
+                try:
+                    full.add(int(value))
+                except (TypeError, ValueError):
+                    pass
+            ep_map = {}
+            for key, values in (episodes or {}).items():
+                try:
+                    sn = int(key)
+                except (TypeError, ValueError):
+                    continue
+                for value in values or []:
+                    try:
+                        ep = int(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if ep >= 1:
+                        ep_map.setdefault(sn, set()).add(ep)
+            if full or ep_map:
+                target = sorted(full | set(ep_map))
+            else:
+                # 新的选择字段为空 = 不限定（全剧）；沿用旧的全季清单。
+                target = [x.get("season_number") for x in (tv.get("seasons") or [])
+                          if x.get("season_number") is not None]
+            plan = [(sn, None if sn in full else sorted(ep_map.get(sn, ())))
+                    for sn in target]
+        elif season is not None:
+            try:
+                plan = [(int(season), None)]
+            except (TypeError, ValueError):
+                plan = []
+        else:
+            plan = [(x.get("season_number"), None) for x in (tv.get("seasons") or [])
+                    if x.get("season_number") is not None]
         have = {int(e.get("ParentIndexNumber") or 0) for e in meta.episodes(sid)}
-        for sn in seasons:
+        for sn, only_eps in plan:
             if sn in have:
                 try:
-                    n += M.apply_episode_metadata(meta, sid, tv["id"], sn)
+                    if only_eps is not None and not only_eps:
+                        continue
+                    if only_eps is None:
+                        n += M.apply_episode_metadata(meta, sid, tv["id"], sn)
+                    else:
+                        n += M.apply_episode_metadata(meta, sid, tv["id"], sn,
+                                                     episodes=only_eps)
                 except Exception:
                     pass
     return ok, n, tv.get("id"), want

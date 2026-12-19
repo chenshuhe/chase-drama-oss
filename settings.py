@@ -190,12 +190,14 @@ GROUPS = [
     },
     {
         "id": "appearance", "title": "外观",
-        "desc": "切换整套界面主题。三套主题的布局与组件形态完全不同，保存后刷新页面生效。",
+        "desc": "选择适合当前工作方式的界面主题；现有主题 ID 和配置保持兼容。",
         "fields": [
             {"key": "UI_THEME", "label": "界面主题", "type": "select",
-             "options": [["classic", "经典 · 放映室（原有）"],
-                         ["editorial", "编辑 · 亮色排版"],
-                         ["cards", "卡片 · 移动优先"]],
+             "options": [["classic", "Cinema Noir · 影院黑金"],
+                         ["editorial", "Nordic Editorial · 北欧编辑室"],
+                         ["cards", "Aurora · 极光卡片"],
+                         ["midnight", "Midnight Ops · 深海控制台"],
+                         ["atelier", "Film Atelier · 电影典藏馆"]],
              "default": "classic"},
         ],
     },
@@ -219,6 +221,10 @@ GROUPS = [
             {"key": "AUTH_TRUST_PROXY", "label": "信任反向代理头", "type": "bool", "default": "0",
              "hint": "仅当服务部署在可信反向代理（Nginx/Caddy/Traefik）之后才开启；"
                      "开启后会用 X-Forwarded-Proto / X-Forwarded-For 判断协议与客户端 IP。"},
+            {"key": "LOCAL_SOURCE_ROOTS", "label": "允许的本地来源根目录（可选）", "type": "text",
+             "default": "",
+             "hint": "逗号/分号分隔的容器内路径白名单，例如 /sources,/mnt/media；"
+                     "留空表示允许容器内任意已挂载目录（仍拒绝文件系统根目录与 .. 越界）。"},
         ],
     },
 ]
@@ -543,9 +549,15 @@ def apply():
 
     try:
         import metadata
-        metadata.TMDB_KEY = (v.get("TMDB_API_KEY") or "").strip()
-        metadata.TMDB_PROXY = (v.get("TMDB_PROXY") or "").strip()
+        new_key = (v.get("TMDB_API_KEY") or "").strip()
+        new_proxy = (v.get("TMDB_PROXY") or "").strip()
+        changed = (new_key != getattr(metadata, "TMDB_KEY", "")
+                   or new_proxy != getattr(metadata, "TMDB_PROXY", ""))
+        metadata.TMDB_KEY = new_key
+        metadata.TMDB_PROXY = new_proxy
         metadata._opener = None
+        if changed:
+            metadata.clear_lookup_cache()
     except Exception:
         pass
 

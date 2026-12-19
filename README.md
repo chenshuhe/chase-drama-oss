@@ -1,22 +1,30 @@
 # 追剧助手 · Chase-Drama
 
-一个自托管的 **Alist → Emby strm 同步助手**：按目录批量扫描网盘（通过 Alist），自动生成 `.strm` 文件、清洗目录名、写入 `movie.nfo` / `tvshow.nfo` / `season.nfo`，让 Emby 直接收录并刮出海报、简介、评分；未匹配到 TMDB 的影片会被隔离到待处理页，可手动改名后重新同步，做到「可以少，但是不能有错」。
+一个自托管的**多来源 → Emby 媒体同步助手**：既支持 **Alist → Emby strm**，也支持**本地目录 → Emby direct（原地写 NFO，不搬动原视频）**；自动清洗目录名、写入 `movie.nfo` / `tvshow.nfo` / `season.nfo`，让 Emby 直接收录并刮出海报、简介、评分；未匹配到 TMDB 的影片会被隔离或保留待重试，做到「可以少，但是不能有错」。
 
 ## 功能
 
-### 影视同步（通用）
-- 按 Alist 目录定时同步，自动生成 `strm`（电影 / 剧集 / 综艺 / 动漫 / 短剧）
-- 目录名智能清洗（去排序前缀、分辨率、语言、片名后缀等）
-- 入库前写 `nfo`（TMDB 元数据），Emby 首次扫描即可读到
-- 同 URL 跨目录去重，避免同一集出现两份
-- 未匹配 TMDB 的影片隔离到「未匹配」页（分页 / 改名重同步）
-- 编辑 / 新增 / 删除同步目录，独立同步间隔
-- 同步日志、运行日志
+### 媒体来源与影视同步（Alist / 本地目录）
+- **多来源统一管理**：每个来源独立配置、独立快照、独立日志（`media_sources` / `media_source_snapshots` / `media_source_logs`），可同时配置多个 Alist 来源与本地目录来源；单来源失败不影响其他来源。
+- **Alist 来源（`strm` 模式）**：按 Alist 目录定时同步，自动生成 `strm`（电影 / 剧集 / 综艺 / 动漫 / 短剧），保持原有行为不变。
+- **本地目录来源（`direct` 模式）**：
+  - **不复制、不移动、不重命名、不删除原视频，也不生成任何 `.strm`**；
+  - 只在原视频旁原地写入 sidecar NFO（电影 `movie.nfo`、剧集 `tvshow.nfo` / `season.nfo`），Emby 直接读取本地原视频；
+  - 默认不覆盖用户已有的 NFO；开启 `NFO_OVERWRITE=1` 时，仅覆盖由本程序生成（manifest 有登记）且内容变化的 NFO；
+  - 增量同步：新增 / 大小或 mtime 变化才写 NFO；删除只记录 `missing`，绝不删除任何原视频。
+- **统一解析流水线**：两类来源共用同一套命名清洗、季集识别、花絮识别与 TMDB 元数据逻辑；「影视同步目录」升级为「媒体来源」，旧 `/api/folders*` 接口保留为兼容层。
+- **扫描安全**：本地来源只接受容器内绝对路径，拒绝 `..` 与文件系统根目录，可用 `LOCAL_SOURCE_ROOTS` 限定白名单；默认不跟随符号链接并拒绝越界链接；根目录不存在/不可读直接失败，不当作空目录；不完整扫描（子目录失败、超限、超时）不推进快照。
+- **Emby 映射与批量刷新**：每个来源可单独配置 `emby_path`（Emby 容器内看到的路径）；写入或新增/变更后按媒体库路径匹配，合并目录后批量调用 `/Library/Media/Updated`（每批 100 条）；路径未映射或连接失败会明确记录 `emby_error`，任务降级为 `completed_with_errors`。
+- **预览与测试**：同步前可「预览」（只读扫描 + 解析，不写文件、不更新快照、不触发 Emby），也可「测试来源」（目录可读/可写/视频数量 + Emby 映射 + Alist 可访问）。
+- **冲突提示**：跨来源路径重叠/包含关系只提示、不自动删改任何文件；任务按路径互斥执行。
+- 同步日志、运行日志；未匹配 TMDB 的影片：Alist 来源隔离到「未匹配」页（分页 / 改名重同步），本地来源保留原视频、不写 NFO，完整扫描后会重试。
 
 ### 追剧（可选，面向 xiaoya 全家桶）
 - 通过网盘分享链接自动转存、更新到追剧库
 - 夸克分享增量转存（每次同步前比对分享目录）
 - 剧集命名、特别篇排序、TMDB 元数据补全
+- **名称字段分离**：TMDB 名称必填，用于匹配 TMDB；网盘搜索名称可选，用于搜索网盘资源，留空时自动回退到 TMDB 名称
+- **TMDB 多选匹配**：匹配 TMDB 时弹出搜索结果，可展开剧集并像文件夹一样勾选「全项目（所有季与集）」、任意多个整季，或展开某季选择具体集数；选择保存为 `tmdb_seasons` / `tmdb_episodes`（兼顾旧 `tmdb_season` 单季字段），并用于同步过滤、集数对齐、自动补充缺失季以及 Emby 分集元数据补全
 - **手动绑定**：自动订阅搜不准、或分享换源时，在「追剧」列表点「手动绑定」，
   左侧选 TMDB 剧集、右侧选网盘资源，确认后自动换源、生成 strm 并触发 Emby 扫描收录；
   绑定的 TMDB 条目会保存下来，后续集数对齐和元数据补全都以它为准
@@ -58,19 +66,21 @@ docker compose --profile search up -d
   `field` 取 `note` / `url` / `source`；`mode` 取 `keyword` / `regex`；`action` 取 `hide`（隐藏）/ `boost`（置顶加权）。
   保存前会做 JSON 与规则字段校验，非法条目会被拒绝。
 
-### 三套界面主题
+### 五套界面主题
 
-`UI_THEME` 决定首页渲染哪套模板，三套的**布局与组件形态完全不同**，不只是换配色：
+`UI_THEME` 决定首页布局与主题配色，原有三个 ID 保持兼容，并新增两套桌面工作空间：
 
 | 值 | 名称 | 形态 |
 | --- | --- | --- |
-| `classic`（默认） | 经典 · 放映室 | 原有暗色主题，顶部导航 + 卡片列表 + 底部标签栏，保持不动 |
-| `editorial` | 编辑 · 亮色排版 | 白底大留白、衬线刊头大标题、左侧竖排导航、数据以表格编排 |
-| `cards` | 卡片 · 移动优先 | 大色块渐变、圆角卡片流、底部固定 Tab、底部弹出面板 |
+| `classic`（默认） | Cinema Noir · 影院黑金 | 暖炭色放映室、顶部导航、剧集清单与底部移动导航 |
+| `editorial` | Nordic Editorial · 北欧编辑室 | 纸白档案、衬线刊头、左侧导航与表格台账 |
+| `cards` | Aurora · 极光卡片 | 渐变刊头、剧集卡片、触屏底部导航；宽屏改为双栏工作区 |
+| `midnight` | Midnight Ops · 深海控制台 | 深海蓝底色、左侧控制台导航、青色进度信号与紧凑运维清单 |
+| `atelier` | Film Atelier · 电影典藏馆 | 暖纸色典藏台、酒红标记、左侧图标轨与方形档案卡片 |
 
-切换方式：网页「设置 → 外观」选择并保存（页面会自动刷新）；两套新主题页脚/设置页也提供一键切换；
-也可直接调用 `POST /api/theme {"theme":"editorial"}`。三套主题共用 `static/app-core.js`
-作为数据层（只负责取数与动作，不含任何视觉样式），因此功能一致而观感独立。
+在「设置 → 界面主题」中可先选择预览卡片，再点击应用；老的设置下拉框和 `POST /api/theme {"theme":"editorial"}` 仍可使用。`midnight` 复用编辑室模板的左侧导航结构并覆盖为深色控制台，`atelier` 复用卡片模板并覆盖为图标轨 + 纸面方形卡片。登录页、未匹配影片页也会读取已选主题。所有主题共用 `static/app-core.js` 的数据与动作接口。订阅列表支持关键词搜索、状态筛选与排序。
+
+移除追剧订阅时默认只删除追剧助手中的订阅配置，保留 Emby 媒体、STRM 目录、Alist 挂载与网盘转存文件。
 
 ### 可选登录鉴权（默认关闭）
 
@@ -101,7 +111,7 @@ docker compose up -d --build
 打开 `http://NAS_IP:5152` → 顶部「设置」标签，按分组填写 Emby / Alist / 媒体路径，点「保存设置」后立即生效；
 每个分组都有「测试连接」按钮，可以当场确认地址、密钥是否正确。
 
-确认连接正常后，进入「影视同步」页点「新增」添加第一个目录即可。
+确认连接正常后，进入「媒体来源」（原「影视同步」）页点「新增来源」添加第一个来源即可。
 
 > `.env` 仍然可用，适合批量部署或首次启动；网页里保存过的值优先级更高，会覆盖 `.env` 同名变量。
 >
@@ -115,6 +125,80 @@ docker compose up -d --build
 | --- | --- | --- |
 | `WRITE_MODE=local` | 应用容器直接写挂载进来的媒体目录 | 把媒体根目录挂到容器（与 `LIBRARY_ROOT` 一致） |
 | `WRITE_MODE=docker` | 通过 Docker API 在 Emby 容器内写文件（同 xiaoya 全家桶） | 挂载 `/var/run/docker.sock` |
+
+## 多来源媒体同步（Alist / 本地目录）
+
+「媒体来源」页支持两种来源类型，同一时间可并存多个来源：
+
+| 来源类型 | 写入模式 | 扫描内容 | 写入物 | 原视频 | 适用场景 |
+| --- | --- | --- | --- | --- | --- |
+| `alist` | 仅 `strm` | 通过 Alist API 递归列目录 | `.strm` + `.nfo`（写入目标目录） | 不涉及 | 网盘资源经 Alist 挂载，Emby 通过 strm 播放 |
+| `local` | 仅 `direct`（首期不支持 `mirror`） | 直接扫描容器内本地目录 | 仅原地写 sidecar NFO（`movie.nfo` / `tvshow.nfo` / `season.nfo`） | **不复制、不移动、不重命名、不删除**，也**不生成 strm** | 已下载到 NAS 本地磁盘的影片/剧集 |
+
+### 本地目录来源的安全约束
+
+- 来源路径必须是**容器内绝对路径**；拒绝 `..` 段与文件系统根目录（`/`、`C:\` 等）。
+- 可选白名单 `LOCAL_SOURCE_ROOTS`（逗号/分号分隔，如 `/sources,/mnt/media`）；配置后只允许该目录及其子目录，留空表示允许容器内任意已挂载目录（仍执行上述限制）。
+- 扫描使用 `os.scandir` 递归，不拼接 shell 命令；**默认不跟随符号链接**，且无论是否跟随都会拒绝指向来源根目录之外的符号链接；开启「跟随符号链接」时会做 `(st_dev, st_ino)` 循环检测。
+- 根目录不存在/不是目录/不可读 → 任务直接失败并保留上次快照；**绝不当作空目录**。子目录读取失败、文件数达到 `ALIST_SCAN_MAX_FILES`、扫描超时 → `complete=False`，状态记为 `partial`，**不推进/不清空快照**。
+- 「写入 NFO」开启时来源目录需可写；只读挂载请关闭「生成 NFO」（仍可扫描并触发 Emby 刷新，但无 NFO 可写）。
+
+### Docker 双容器挂载示例
+
+Chase-Drama 与 Emby 需要**各自**以容器内路径访问同一份媒体文件（路径可以不同，通过来源的「Emby 路径」映射）：
+
+```yaml
+services:
+  chase-drama:
+    volumes:
+      - ./data:/data
+      # 本地来源目录：需要原地写 NFO 时用读写挂载
+      - /mnt/nas/media/movies:/sources/movies
+      - /mnt/nas/media/tv:/sources/tv
+    environment:
+      LOCAL_SOURCE_ROOTS: /sources          # 可选：限制可配置的本地来源范围
+
+  emby:
+    volumes:
+      # Emby 只需只读即可读取原视频与 NFO；容器内路径可以与上面不同
+      - /mnt/nas/media/movies:/media/movies:ro
+      - /mnt/nas/media/tv:/media/tv:ro
+```
+
+对应在「媒体来源」里新增本地来源时填写：
+
+- 来源路径：`/sources/movies`（Chase-Drama 容器内）
+- Emby 路径：`/media/movies`（Emby 容器内，用于刷新 `/Library/Media/Updated` 与媒体库匹配）
+- 媒体库：`电影`（剧集填 `电视剧`，决定按电影还是剧集解析与生成 NFO）
+
+> 不需要挂载 Docker Socket；`WRITE_MODE` 仅影响追剧的写入通道，本地来源 direct 模式不依赖它。
+> 若把来源目录以 `:ro` 挂载，请关闭该来源的「生成 NFO」，否则测试来源会提示不可写。
+
+### Emby 路径映射与刷新
+
+- 同步写入后，Chase-Drama 按来源的 `emby_path` 拼出实际目录，调用 Emby `/Library/VirtualFolders` 匹配所属媒体库的路径；匹配不到任何库会记录「Emby 路径未匹配到任何媒体库」并将任务降级为 `completed_with_errors`。
+- 匹配成功的目录会合并为一次 `/Library/Media/Updated` 请求（每批最多 100 条），而不是逐个目录通知；没有新增/变更时不会重复请求 Emby。
+- 测试来源时也会校验 `emby_path` 是否能连上 Emby 并落到某个媒体库路径内。
+- `emby_path` 必须是 Emby 进程/容器内能看到的绝对路径（Linux 风格 `/media/...`）；Chase-Drama 与 Emby 的挂载路径不同时，务必分别填写来源路径与 Emby 路径。
+
+### 未匹配影视的处理
+
+- Alist 来源保持原有逻辑：电影未匹配 TMDB 时移入未匹配区（`PENDING_LIB` / 待处理页），不加入 Emby。
+- 本地来源：电影未匹配 TMDB 时**保留原视频、不写 NFO**，记录 `unmatched_shows` 并排除出快照，下次完整扫描会自动重试；不会因此删除或移动任何文件。
+
+> Alist 多来源与「设置 → 网盘搜索」里的 PanSou 多来源是两回事：前者是同步的媒体来源，后者只影响「搜索」页与自动订阅/换源。
+
+### 数据库升级、备份与回滚
+
+- 启动或首次调用 `folders.init_tables` 时自动建新表：`media_sources`、`media_source_snapshots`、`media_source_logs`、`media_source_artifacts`（程序生成的 NFO 清单）、`media_migrations`。
+- 若存在旧 `folders` / `folder_snapshots` / `folder_logs` 数据且尚未迁移：
+  1. 先在 `DB_PATH` 同级 `backups/` 目录生成 `pre-migration-*.db` 备份；
+  2. 逐条迁移旧目录为 `source_type='alist'`、`target_mode='strm'` 的来源（保留 `legacy_folder_id`、启用状态、间隔、上次同步/消息/新增数及快照/日志）；
+  3. 逐字段/快照/日志校验并查重，任何一项失败立即 `ROLLBACK`（旧表保持原样并抛错，修复后可安全重试）；
+  4. 校验通过后记录 `media_migrations(name='folders_to_media_sources_v1')`，重复执行幂等，不会重复插入。
+- 旧 `/api/folders*` 接口全部保留为兼容层（读写均落到 `media_sources`，`alist_path` 映射 `source_root`），旧页面/脚本可继续使用。
+- **回滚**：停止服务后执行 `python db_backup.py --restore backups/pre-migration-xxxx.db --yes`，即可恢复到迁移前的旧表结构（恢复前会自动校验备份、保留 `pre-restore-*.db` 现场副本并做完整性检查）。
+- 删除来源只删除配置、快照、日志与 artifact 登记，**不删除任何媒体文件**。
 
 ## 同步写入策略与命名层
 
@@ -143,7 +227,7 @@ docker compose up -d --build
 `task_manager.py` 的任务中心，不再各自创建线程：
 
 - **并发可控**：`SYNC_MAX_WORKERS` 默认 `2`，允许 `1–3`；保存设置后即时调整（设置 → 任务与扫描）。
-- **去重**：同一 `show_id`（`show:<id>`）、同一影视目录（`folder:<id>`）在 queued/running 期间只保留一个任务。
+- **去重**：同一 `show_id`（`show:<id>`）、同一媒体来源（`source:<id>`，兼容旧 `folder:<id>`）在 queued/running 期间只保留一个任务。
 - **路径互斥**：任务按目标媒体目录 / Alist 挂载目录加锁，规范化后判断「相同路径或父子路径」互斥；
   无冲突的不同任务可并发执行。
 - **任务生命周期**：`POST /api/jobs/<id>/cancel` 取消任务（queued 立即变为 `cancelled`；running 置取消标记，
@@ -203,7 +287,7 @@ docker compose up -d --build
 | 网盘搜索（可选） | 多个 PanSou 地址，逐个测试；单源失败不影响其它源 |
 | 自定义 | 自定义搜索源、过滤/加权规则（JSON，保存时校验） |
 | 高级 | 命名模板、自动选优阈值、分享根目录、体检通知地址、是否更新已存在的 strm/nfo |
-| 外观 | `UI_THEME`：三套界面主题一键切换（保存后刷新页面） |
+| 外观 | `UI_THEME`：五套界面主题一键切换（保存后刷新页面） |
 | 安全与登录 | `AUTH_ENABLED` 开关、登录用户名、登录密码（PBKDF2 哈希存储） |
 
 密钥类字段（Emby API Key、Alist Token、TMDB Key 等）不会回传到浏览器；留空表示「不修改」。
@@ -235,10 +319,11 @@ docker compose up -d --build
 | `TMDB_API_KEY` | 空 | TMDB API Key |
 | `TMDB_PROXY` | 空 | 访问 TMDB 的代理 |
 | `NOTIFY_URL` | 空 | 体检通知 Webhook（企业微信机器人 / Server酱 / 通用 JSON） |
-| `NFO_OVERWRITE` | `0` | 设为 `1` 时，已存在的 strm/nfo 内容变化会覆盖更新（见「同步写入策略」） |
+| `NFO_OVERWRITE` | `0` | 设为 `1` 时，已存在的 strm/nfo 内容变化会覆盖更新（见「同步写入策略」）；本地来源仅覆盖由本程序生成（manifest 登记）的 NFO，用户已有 NFO 始终保留 |
+| `LOCAL_SOURCE_ROOTS` | 空 | 可选，本地来源根目录白名单（逗号/分号分隔的容器内路径，如 `/sources,/mnt/media`）；留空允许任意已挂载目录（仍拒绝根目录与 `..`） |
 | `PANSOU_SOURCES` | 空 | 可选，JSON 数组，多个 PanSou 地址（如 `["http://a:8888","http://b:8888"]`）；旧 `PANSOU` 单地址仍兼容 |
 | `CHASE_ENABLED` | `1` | 设为 `0` 隐藏「追剧」页，只保留影视同步 |
-| `UI_THEME` | `classic` | `classic` / `editorial` / `cards`，三套界面主题 |
+| `UI_THEME` | `classic` | `classic` / `editorial` / `cards` / `midnight` / `atelier`，五套界面主题 |
 | `AUTH_ENABLED` | `0` | `1` 开启登录鉴权（还需设置 `AUTH_PASS`） |
 | `AUTH_USER` / `AUTH_PASS` | `admin` / 空 | 登录用户名与密码；网页设置保存的密码会转 PBKDF2 哈希 |
 
@@ -253,7 +338,12 @@ db_backup.py      数据库备份 / 校验 / 离线恢复（也可 python db_bac
 settings.py       运行时配置中心（网页设置 / 热更新 / 连通性测试 / 密码哈希）
 auth.py           可选登录鉴权（默认关闭，开关在设置页）
 core.py           Alist / Emby / Docker / PanSou 基础设施与 URL 校验
-folders.py        影视同步：扫描、清洗、写 strm/nfo、去重、未匹配隔离
+sources/          多来源适配器与写入器
+  base.py          统一 MediaFile / ScanResult / MediaEntry / MediaSourceAdapter
+  alist_adapter.py  Alist 来源适配器（包装 core.Alist.walk）
+  local_adapter.py  本地目录来源适配器（安全扫描、路径约束、身份指纹）
+  writers.py        AlistStrmWriter / LocalDirectWriter / ArtifactManifest / 原子写入
+folders.py        多来源同步引擎：迁移、扫描、解析、来源/目标写入、Emby 刷新、日志与快照
 stage.py          命名清洗与 nfo 生成
 naming.py         剧集/电影文件名解析与季集映射
 naming_lib.py     命名规则库
@@ -272,6 +362,7 @@ tests/            naming_fixtures.py / naming_baseline.json / naming_diff_report
                   / test_db_and_metadata.py（迁移 / 备份 / single-flight）
                   / test_auth_hardening.py（登录限流 / Origin / 可信来源 / Secure Cookie）
                   / test_backup_and_limits.py（备份校验恢复 / TMDB 响应上限）
+                  / test_media_sources.py（适配器契约 / 本地 direct / 多源并存 / 迁移回滚 / 来源 API）
 ```
 
 ## 常见问题
@@ -286,6 +377,10 @@ tests/            naming_fixtures.py / naming_baseline.json / naming_diff_report
 - **切换主题后页面空白**：确认 `templates/` 下存在 `theme-editorial.html` / `theme-cards.html` 且 `static/app-core.js` 可访问；在设置页把 `UI_THEME` 改回 `classic` 可随时回到原主题。
 - **带提取码的夸克分享同步失败**：升级到本版本后，新增探测、同步、补季、自动换源全链路都会透传提取码；若仍失败，看日志页是否为分享失效。
 - **改了 `STREAM_BASE` 但旧 strm 还是旧地址 / 一直没海报简介**：默认「已存在就跳过」，到「设置 → 高级」打开「更新已存在的 strm / nfo」（`NFO_OVERWRITE=1`），下次同步会按内容比较覆盖，并补齐此前 TMDB 查询失败写下的基础 nfo。保持关闭则完全维持原有行为。
+- **Local 来源提示目录不可写**：容器内以 `:ro` 挂载了来源目录，需要原地写 NFO 时改为读写挂载；或编辑来源关闭「生成 NFO」。
+- **Local 来源提示不在允许的根目录内**：检查 `.env` / 设置页的 `LOCAL_SOURCE_ROOTS` 是否包含该容器内路径（留空则不限制）。
+- **本地来源一直 `completed_with_errors` 且提示 Emby 路径未匹配**：确认来源的「Emby 路径」填的是 **Emby 容器内**能看到的绝对路径，且该路径位于 Emby 某个媒体库的路径之下（类型在「测试来源」里可直接看到 Emby 检查结果）。
+- **本地来源没有生成 strm**：direct 模式按设计**不生成 strm**，只写 sidecar NFO，Emby 直接读取原视频；需要 strm 请使用 Alist 来源。
 - **切换命名层后会不会把库里文件改名**：不会。已存在文件仍走跳过判定，只有此后新写入的文件使用统一后的规则；逐样本影响对照见 `命名规则差异报表.md`。
 
 ## 本次修复记录
@@ -299,11 +394,18 @@ tests/            naming_fixtures.py / naming_baseline.json / naming_diff_report
 - **路径与命令注入**：统一改用 `shlex.quote`；`stage.clean_dir_name()` 不再把危险输入原样兜底返回；`folders.restore_pending()` 与 `_write_direct.flush()` 增加 `os.path.realpath` 目标库前缀校验，拒绝 `.`、`..`、绝对路径与越界写入。
 - **SSRF / CSRF / 配置注入**：`core._req`、连通性测试、体检通知都限定 `http/https` 并拒绝内嵌凭据，响应体上限 8 MB；`settings.test()` 的表单值先过校验；`DOCKER_SOCK`、`EMBY_CONTAINER` 做白名单校验；开启鉴权时做 `Origin` 同源校验。
 - **配置漂移与性能**：`settings.apply()` 同步 `SHARE_ROOT` / `MOUNT_ROOT` 热更新；PanSou 多源改为并发请求；`init_db()` 补齐常用查询索引；`DB_PATH` 默认值与 Dockerfile / compose 对齐到 `/data/chase.db`。
-- **新能力**：默认关闭的可开关登录鉴权（`auth.py` + `templates/login.html`）、三套界面主题（`UI_THEME`）与共享数据层 `static/app-core.js`。
+- **新能力**：默认关闭的可开关登录鉴权（`auth.py` + `templates/login.html`）、五套界面主题（`UI_THEME`）与共享数据层 `static/app-core.js`。
 - **同步链路优化（第二阶段）**：统一命名层（`naming_lib` 转发 `naming`，10/10 路径样本一致，
   详见 `命名规则差异报表.md`）；`NFO_OVERWRITE` 开关 + 内容比较更新（strm/nfo 变得可更新、
   TMDB 失败的基础 nfo 可补齐）；`stage.nfo_files` 短路 + `metadata` 6h TTL 缓存减少重复 TMDB 请求；
   新增 `tests/` 契约测试与基准采集脚本。
+
+- **多来源同步升级**：新增 `sources/`（统一 `MediaSourceAdapter` / `MediaFile` / `ScanResult` / `Destination Writer`），
+  支持 Alist（strm）与本地目录（direct：原视频不动、不生成 strm、原地写 sidecar NFO）并存；
+  新增 `media_sources` / `media_source_snapshots` / `media_source_logs` / `media_source_artifacts` / `media_migrations`
+  与旧 `folders` 自动迁移（迁移前 `pre-migration-*` 备份、字段/快照/日志校验、失败回滚、幂等）；
+  `/api/sources*` 新来源 API 与旧 `/api/folders*` 兼容层；三套布局主题统一支持五种配色及「媒体来源」管理（类型/路径/Emby 路径/预览/测试/冲突提示）；
+  批量 Emby 刷新与明确错误、本地扫描安全约束与不完整扫描保留快照。
 
 ## 本地验证
 
@@ -312,15 +414,37 @@ tests/            naming_fixtures.py / naming_baseline.json / naming_diff_report
 ```bash
 python -m pip install -r requirements.txt
 python -m compileall -q .
+python -m unittest discover -s tests -v
 python -m unittest discover -s tests -p "test_*.py"      # 契约 / 任务中心 / 扫描安全 / 数据库迁移
 python tests/naming_diff_report.py --impact               # 命名规则差异报表 / 切换后复核
 python -c "import app; c=app.app.test_client(); print(c.get('/api/status').status_code)"
 ```
 
-更完整的检查（三套主题渲染、鉴权开关、CSRF/SSRF 拒绝、路径穿越拒绝、nfo/strm 更新策略、
-TMDB 短路与缓存等）可用 Flask `test_client` + `unittest.mock` 逐项断言；本项目修复版本已按该方式
-完成 64 项端到端验证与 25 项同步链路专项验证；新增 `tests/` 下任务中心、扫描安全、数据库备份恢复、
-认证强化、TMDB 响应上限等 mock 测试（不依赖真实 Alist/Emby/TMDB）。
+更完整的检查（五种主题渲染、鉴权开关、CSRF/SSRF 拒绝、路径穿越拒绝、nfo/strm 更新策略、
+TMDB 短路与缓存等）可用 Flask `test_client` + `unittest.mock` 逐项断言；当前 `tests/` 下共有
+**130 项**自动化测试通过，覆盖任务中心、扫描安全、数据库备份恢复、认证强化、TMDB 响应上限、多源媒体同步
+（适配器契约 / 本地 direct / 多源并存 / 迁移回滚 / 来源 API）、TMDB 季/集多选与五主题合约。
+
+五主题响应式烟测：
+
+```bash
+python -m pip install playwright && python -m playwright install chromium  # 首次需浏览器
+python tests/e2e_theme_smoke.py
+python tests/e2e_tmdb_season.py   # 五主题 TMDB 季/集多选交互烟测（桌面 + 移动）
+```
+
+烟测覆盖 5 主题 × 6 个导航面板 × 3 视口，共 90 项溢出/错误检查，并把 15 张截图写到
+`docs/screenshots/`；`e2e_tmdb_season.py` 另生成 5 张桌面 + 5 张移动端截图并验证季/集选择回填。
+> 说明：以上为静态检查与 mock 单元/烟测结果；本项目未在真实 NAS / Emby 环境完成端到端联调，实际部署后请先用「测试来源」「预览」确认路径与权限。
+
+## 项目文档
+
+- [基线与改造盘点](BASELINE_AUDIT.md)
+- [前端 DOM / API / 事件合约](UI_CONTRACT.md)
+- [多源同步设计](MULTI_SOURCE_DESIGN.md)
+- [UI 设计系统与主题规范](UI_DESIGN_SYSTEM.md)
+- [数据库迁移、备份与回滚](MIGRATION.md)
+- [测试报告](TEST_REPORT.md)
 
 ## License
 

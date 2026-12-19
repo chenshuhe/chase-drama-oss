@@ -1,0 +1,134 @@
+{
+  "generated_at": "2026-12-19T02:30:28.097711+00:00",
+  "themes": [
+    {
+      "theme": "classic",
+      "name": "喜人奇妙夜",
+      "id": "257161",
+      "season": "",
+      "seasons": "[1]",
+      "episodes": "{\"2\":[1,3]}",
+      "status": "已匹配：喜人奇妙夜（2024） · 第 1 季（整季）；第 2 季 第 1 集、第 3 集"
+    },
+    {
+      "theme": "editorial",
+      "name": "喜人奇妙夜",
+      "id": "257161",
+      "season": "",
+      "seasons": "[1]",
+      "episodes": "{\"2\":[1,3]}",
+      "status": "已匹配：喜人奇妙夜（2024） · 第 1 季（整季）；第 2 季 第 1 集、第 3 集"
+    },
+    {
+      "theme": "cards",
+      "name": "喜人奇妙夜",
+      "id": "257161",
+      "season": "",
+      "seasons": "[1]",
+      "episodes": "{\"2\":[1,3]}",
+      "status": "已匹配：喜人奇妙夜（2024） · 第 1 季（整季）；第 2 季 第 1 集、第 3 集"
+    },
+    {
+      "theme": "midnight",
+      "name": "喜人奇妙夜",
+      "id": "257161",
+      "season": "",
+      "seasons": "[1]",
+      "episodes": "{\"2\":[1,3]}",
+      "status": "已匹配：喜人奇妙夜（2024） · 第 1 季（整季）；第 2 季 第 1 集、第 3 集"
+    },
+    {
+      "theme": "atelier",
+      "name": "喜人奇妙夜",
+      "id": "257161",
+      "season": "",
+      "seasons": "[1]",
+      "episodes": "{\"2\":[1,3]}",
+      "status": "已匹配：喜人奇妙夜（2024） · 第 1 季（整季）；第 2 季 第 1 集、第 3 集"
+    }
+  ],
+  "mobile_themes": [
+    {
+      "theme": "classic",
+      "vw": 390,
+      "vh": 844,
+      "left": 20,
+      "right": 370,
+      "bottom": 793.359375,
+      "footTop": 697.359375,
+      "footBottom": 774.359375,
+      "scrollW": 390,
+      "clientW": 390
+    },
+    {
+      "theme": "editorial",
+      "vw": 390,
+      "vh": 844,
+      "left": 20,
+      "right": 370,
+      "bottom": 818.671875,
+      "footTop": 716.671875,
+      "footBottom": 793.671875,
+      "scrollW": 390,
+      "clientW": 390
+    },
+    {
+      "theme": "cards",
+      "vw": 390,
+      "vh": 844,
+      "left": 0,
+      "right": 390,
+      "bottom": 844,
+      "footTop": 737,
+      "footBottom": 814,
+      "scrollW": 390,
+      "clientW": 390
+    },
+    {
+      "theme": "midnight",
+      "vw": 390,
+      "vh": 844,
+      "left": 20,
+      "right": 370,
+      "bottom": 818.671875,
+      "footTop": 716.671875,
+      "footBottom": 793.671875,
+      "scrollW": 390,
+      "clientW": 390
+    },
+    {
+      "theme": "atelier",
+      "vw": 390,
+      "vh": 844,
+      "left": 0,
+      "right": 390,
+      "bottom": 844,
+      "footTop": 737,
+      "footBottom": 814,
+      "scrollW": 390,
+      "clientW": 390
+    }
+  ],
+  "console_errors": [],
+  "page_errors": [],
+  "screenshots": [
+    "tmdb-season-classic.png",
+    "tmdb-season-editorial.png",
+    "tmdb-season-cards.png",
+    "tmdb-season-midnight.png",
+    "tmdb-season-atelier.png",
+    "tmdb-season-classic-mobile.png",
+    "tmdb-season-editorial-mobile.png",
+    "tmdb-season-cards-mobile.png",
+    "tmdb-season-midnight-mobile.png",
+    "tmdb-season-atelier-mobile.png"
+  ],
+  "all_project_restore": {
+    "name": "喜人奇妙夜",
+    "id": "257161",
+    "season": "",
+    "seasons": "[]",
+    "episodes": "{}",
+    "status": "已匹配：喜人奇妙夜（2024） · 全项目（所有季与集，含新季）"
+  }
+}

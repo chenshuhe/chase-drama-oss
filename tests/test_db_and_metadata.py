@@ -41,7 +41,7 @@ class DbTest(unittest.TestCase):
                   "task_jobs", "schema_migrations", "settings"):
             self.assertIn(t, tables)
         versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
-        self.assertEqual(versions, [1, 2, 3])
+        self.assertEqual(versions, [1, 2, 3, 4, 5, 6])
         tcols = {r[1] for r in conn.execute("PRAGMA table_info(task_jobs)")}
         for col in ("cancel_requested", "progress", "parent_id"):
             self.assertIn(col, tcols)
@@ -53,6 +53,7 @@ class DbTest(unittest.TestCase):
         cols = {r[1] for r in conn.execute("PRAGMA table_info(shows)")}
         self.assertIn("interval_min", cols)
         self.assertIn("tmdb_id", cols)
+        self.assertIn("save_cloud", cols)
         conn.close()
 
     def test_backup_db_creates_readable_copy_and_retention(self):

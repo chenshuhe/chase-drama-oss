@@ -1,0 +1,54 @@
+{
+  "generated_at": "2026-12-19T02:05:47.501413+00:00",
+  "themes": [
+    "classic",
+    "editorial",
+    "cards",
+    "midnight",
+    "atelier"
+  ],
+  "viewports": {
+    "desktop": [
+      1440,
+      900
+    ],
+    "tablet": [
+      768,
+      1024
+    ],
+    "mobile": [
+      390,
+      844
+    ]
+  },
+  "panes": [
+    "shows",
+    "folders",
+    "search",
+    "logs",
+    "tasks",
+    "settings"
+  ],
+  "checks": 90,
+  "console_errors": [],
+  "page_errors": [],
+  "failed_requests": [],
+  "overflow": [],
+  "screenshots": [
+    "theme-classic-desktop.png",
+    "theme-editorial-desktop.png",
+    "theme-cards-desktop.png",
+    "theme-midnight-desktop.png",
+    "theme-atelier-desktop.png",
+    "theme-classic-tablet.png",
+    "theme-editorial-tablet.png",
+    "theme-cards-tablet.png",
+    "theme-midnight-tablet.png",
+    "theme-atelier-tablet.png",
+    "theme-classic-mobile.png",
+    "theme-editorial-mobile.png",
+    "theme-cards-mobile.png",
+    "theme-midnight-mobile.png",
+    "theme-atelier-mobile.png"
+  ]
+}

@@ -31,9 +31,12 @@
   .pager { display:flex; gap:10px; align-items:center; justify-content:center; margin:14px 0; }
   .msg { min-height:20px; font-size:13px; }
   .ok { color:var(--ok); } .err { color:var(--err); }
+  body[data-theme="midnight"]{--bg:#0d1724;--card:#132131;--line:#263b4e;--text:#e8f0f5;--muted:#a4b5c3;--accent:#42c6c4;--ok:#73c7a0;--warn:#e2b55f;--err:#e27d79}
+  body[data-theme="atelier"]{--bg:#eee9df;--card:#f8f5ee;--line:#d6cabc;--text:#292522;--muted:#91857a;--accent:#743b40;--ok:#397353;--warn:#a5792b;--err:#a8322a}
+  body[data-theme="editorial"]{--bg:#f7f6f2;--card:#fff;--line:#ded9cf;--text:#1b1a18;--muted:#8c877e;--accent:#a8322a;--ok:#2f6b45;--warn:#956b15;--err:#a8322a}
 </style>
 </head>
-<body>
+<body data-theme="{{ theme }}">
 <header>
   <h1>未匹配电影</h1>
   <a href="/">← 返回</a>

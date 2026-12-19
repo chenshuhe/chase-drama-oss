@@ -34,16 +34,20 @@ from core import (Alist, Emby, LIB_PATH, LIB_ROOT, MOUNT_ROOT, SHARE_ROOT,
 DB_PATH = os.environ.get("DB_PATH", "/data/chase.db")
 SYNC_INTERVAL = int(os.environ.get("SYNC_INTERVAL", "600"))
 
-# 三套主题：classic 为原有暗色「放映室」主题，另外两套布局与组件形态完全不同
+# 主题 ID 长期持久化在 UI_THEME，旧值必须保持可用。
 THEMES = {
     "classic": "index.html",
     "editorial": "theme-editorial.html",
     "cards": "theme-cards.html",
+    "midnight": "theme-editorial.html",
+    "atelier": "theme-cards.html",
 }
 THEME_LABELS = {
-    "classic": "经典 · 放映室",
-    "editorial": "编辑 · 亮色排版",
-    "cards": "卡片 · 移动优先",
+    "classic": "Cinema Noir · 影院黑金",
+    "editorial": "Nordic Editorial · 北欧编辑室",
+    "cards": "Aurora · 极光卡片",
+    "midnight": "Midnight Ops · 深海控制台",
+    "atelier": "Film Atelier · 电影典藏馆",
 }
 
 
@@ -221,9 +225,28 @@ def _migrate(conn):
             if not _column_exists(conn, "task_jobs", col):
                 conn.execute("ALTER TABLE task_jobs ADD COLUMN %s %s" % (col, ddl))
 
+    def _v4():
+        # 追剧是否转存到自己网盘（仅夸克分享）
+        if not _column_exists(conn, "shows", "save_cloud"):
+            conn.execute("ALTER TABLE shows ADD COLUMN save_cloud INTEGER DEFAULT 0")
+
+    def _v5():
+        # 手动匹配 TMDB 时选择的季；NULL 表示不限定季（全剧）。
+        if not _column_exists(conn, "shows", "tmdb_season"):
+            conn.execute("ALTER TABLE shows ADD COLUMN tmdb_season INTEGER")
+
+    def _v6():
+        # 多季 / 指定集数选择；JSON 存储，旧版 tmdb_season 保留兼容。
+        for col, ddl in (("tmdb_seasons", "TEXT"), ("tmdb_episodes", "TEXT")):
+            if not _column_exists(conn, "shows", col):
+                conn.execute("ALTER TABLE shows ADD COLUMN %s %s" % (col, ddl))
+
     _apply(1, "shows columns", _v1)
     _apply(2, "task_jobs and indexes", _v2)
     _apply(3, "task lifecycle columns", _v3)
+    _apply(4, "show save_cloud option", _v4)
+    _apply(5, "show tmdb season", _v5)
+    _apply(6, "show tmdb multi season selection", _v6)
 
 
 def init_db():
@@ -251,7 +274,13 @@ def init_db():
         ep_count INTEGER DEFAULT 0,
         files TEXT DEFAULT '[]',
         auto INTEGER DEFAULT 0,
-        search_kw TEXT
+        search_kw TEXT,
+        save_cloud INTEGER DEFAULT 0,
+        tmdb_id INTEGER,
+        tmdb_name TEXT,
+        tmdb_season INTEGER,
+        tmdb_seasons TEXT,
+        tmdb_episodes TEXT
     );
     CREATE TABLE IF NOT EXISTS logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -402,7 +431,9 @@ def cleanup_stale(show_name, keep_rels, show_id=None):
     这里先做「删除量太大」保护，再挪到隐藏的 .trash 目录而不是 rm。
     """
     show_dir = f"{LIB_ROOT}/{naming.sanitize(show_name)}"
-    code, out, err = exec_script(f"find {q(show_dir)} -name '*.strm' -print", timeout=120)
+    code, out, err = exec_script(
+        f"find {q(show_dir)} -path {q(show_dir + '/.trash')} -prune -o "
+        f"-name '*.strm' -print", timeout=120)
     if code not in (0, 1):
         log(f"清理残留失败: {err[:200]}", "WARN", show_id)
         return 0
@@ -458,15 +489,16 @@ def _heal_missing_seasons(show, show_id, missing, guide, tried):
     """源覆盖缺季时，从网盘搜索结果里补一个含该季年份文件的源。"""
     name = show.get("name") or ""
     years = set()
-    for (s, e) in guide:
+    for s, rows in (guide or {}).items():
         if s in missing:
-            d = guide[(s, e)][2] or ""
-            if len(d) >= 4:
-                years.add(d[:4])
+            for row in rows or []:
+                d = (row[2] if len(row) > 2 else "") or ""
+                if len(d) >= 4:
+                    years.add(d[:4])
     if not years:
         return None
     try:
-        data = pansou_search((show.get("search_kw") or "").strip() or name)
+        data = pansou_search(_netdisk_search_kw(show))
     except Exception as exc:
         log(f"缺季换源：搜索失败 {str(exc)[:60]}", "WARN", show_id)
         return None
@@ -641,6 +673,57 @@ def prepare(show):
     return sid
 
 
+def _dest_refs(dest_fid, exclude_id=None):
+    """统计还有多少条追剧引用同一个夸克转存目录。"""
+    if not dest_fid:
+        return 0
+    conn = get_db()
+    rows = conn.execute("SELECT id FROM shows WHERE dest_fid=?", (dest_fid,)).fetchall()
+    conn.close()
+    ex = int(exclude_id or 0)
+    return sum(1 for r in rows if int(r["id"]) != ex)
+
+
+def _find_transfer_dest(show):
+    """同一平台同一分享已转存过时，复用已有 dest_fid，避免重复转存占网盘空间。"""
+    if not show.get("share_id"):
+        return None
+    conn = get_db()
+    row = conn.execute(
+        "SELECT dest_fid FROM shows WHERE id!=? AND platform=? AND share_id=? "
+        "AND mode='transfer' AND dest_fid IS NOT NULL AND dest_fid!='' "
+        "ORDER BY id LIMIT 1",
+        (show.get("id") or 0, show.get("platform"), show.get("share_id"))).fetchone()
+    conn.close()
+    return row["dest_fid"] if row else None
+
+
+def _purge_transfer_dest(dest_fid, mount_path, sid=None, label="网盘转存目录"):
+    """清理自有网盘里的转存目录内容，并把目录本身移入回收站。返回清理到的项数。"""
+    removed = 0
+    if mount_path:
+        try:
+            if alist.find_storage(mount_path):
+                removed = max(removed, alist.remove_contents(mount_path) or 0)
+        except Exception as exc:
+            log(f"清理{label}失败: {str(exc)[:120]}", "WARN", sid)
+    cookie = (alist.credentials() or {}).get("quark_cookie") if dest_fid else None
+    if dest_fid and cookie:
+        try:
+            if quark.delete_files(cookie, [dest_fid]):
+                return max(removed, 1)
+        except Exception as exc:
+            log(f"删除{label}文件夹失败: {str(exc)[:120]}", "WARN", sid)
+        try:
+            children = [i.get("fid") for i in quark.list_files(cookie, dest_fid)
+                        if i.get("fid")]
+            if children and quark.delete_files(cookie, children):
+                removed = max(removed, len(children))
+        except Exception as exc:
+            log(f"清理{label}子项失败: {str(exc)[:120]}", "WARN", sid)
+    return removed
+
+
 def switch_to_transfer(show):
     """把夸克分享转存到自有网盘，并把挂载换成 Quark（自有网盘）驱动。返回新 storage_id。"""
     creds = alist.credentials()
@@ -648,9 +731,13 @@ def switch_to_transfer(show):
     if not cookie:
         raise RuntimeError("没有可用的夸克网盘 cookie，无法转存")
     old = alist.find_storage(show["mount_path"])
+    dest_fid = show.get("dest_fid") or _find_transfer_dest(show)
+    if dest_fid:
+        log("复用已转存的网盘目录，避免同一影视重复转存", "INFO", show.get("id"))
     dest, files, title = quark.transfer_share(
         cookie, show["share_id"], show["name"],
-        on_log=lambda m: log(m, "INFO", show.get("id")))
+        on_log=lambda m: log(m, "INFO", show.get("id")),
+        dest_fid=dest_fid, passcode=show.get("share_pwd") or "")
     if old:
         try:
             alist.delete_storage(old["id"])
@@ -810,7 +897,7 @@ def _auto_replace_source(show, show_id, dead_row, tried):
     name = show.get("name") or ""
     existing = {r["share_id"] for r in _show_sources(show_id)} | tried | {show.get("share_id")}
     try:
-        data = pansou_search((show.get("search_kw") or "").strip() or name)
+        data = pansou_search(_netdisk_search_kw(show))
     except Exception as exc:
         log(f"自动换源：搜索失败 {str(exc)[:80]}", "WARN", show_id)
         return None
@@ -862,12 +949,13 @@ def _auto_replace_source(show, show_id, dead_row, tried):
     return None
 
 
-def _season_coverage(name, share_id, pwd=""):
+def _season_coverage(name, share_id, pwd="", guide=None):
     """用 TMDB 指南评估一个分享覆盖哪些季。返回 (dist, total)。"""
     import collections as _c
     try:
-        hit = metadata.search_series(name, kind="tv")
-        guide = metadata.tv_guide(hit["id"]) if hit else {}
+        if guide is None:
+            hit = metadata.search_series(name, kind="tv")
+            guide = metadata.tv_guide(hit["id"]) if hit else {}
         _st, _ti, out = quark.share_walk(share_id, pwd)
         vids = [(d["path"], d["size"]) for d in out
                 if any(d["path"].lower().endswith(e) for e in naming.VIDEO_EXT)]
@@ -885,16 +973,15 @@ def discover_sources(show_id):
     show = dict(conn.execute("SELECT * FROM shows WHERE id=?", (show_id,)).fetchone())
     conn.close()
     name = show.get("name") or ""
-    hit = metadata.search_series(name, kind="tv")
-    if not hit:
+    guide = _show_full_guide(show)
+    if not guide:
         return {"ok": True, "attached": [], "reason": "TMDB 未收录"}
-    guide = metadata.tv_guide(hit["id"])
-    seasons = sorted(k for k in guide if k != 0)
+    seasons = _target_tmdb_seasons(show, guide)
     cur = _season_coverage(name, show.get("share_id") or "",
-                           show.get("share_pwd") or "")[0] or {}
+                           show.get("share_pwd") or "", guide)[0] or {}
     covered = set(k for k in seasons if cur.get(k, 0) >= 3)
     for r in _show_sources(show_id):
-        d, _n = _season_coverage(name, r["share_id"], r.get("share_pwd") or "")
+        d, _n = _season_coverage(name, r["share_id"], r.get("share_pwd") or "", guide)
         for k in seasons:
             if (d or {}).get(k, 0) >= 3:
                 covered.add(k)
@@ -908,7 +995,7 @@ def discover_sources(show_id):
         _p, sid, pwd = parse_share_url(it.get("url") or "", it.get("password") or "")
         if not sid or sid in existing or sid == show.get("share_id"):
             continue
-        d, n = _season_coverage(name, sid, pwd)
+        d, n = _season_coverage(name, sid, pwd, guide)
         add = [k for k in missing if (d or {}).get(k, 0) >= 3]
         if add:
             attach_source(show_id, "quark", sid, pwd, f"补季 {','.join('S%d'%k for k in add)}")
@@ -930,13 +1017,7 @@ def _supplementary_items(show, show_id, have, old_urls=None, existing=None):
     rows = _show_sources(show_id)
     if not rows:
         return None
-    guide = {}
-    try:
-        hit = metadata.search_series(show.get("name") or "", kind="tv")
-        if hit:
-            guide = metadata.tv_guide(hit["id"])
-    except Exception:
-        guide = {}
+    guide = _show_full_guide(show)
     out_items, out_videos, added = [], [], 0
 
     def _source_videos(src):
@@ -974,6 +1055,7 @@ def _supplementary_items(show, show_id, have, old_urls=None, existing=None):
             parsed = naming.parse_files(show["name"], vids)
             if guide:
                 parsed, _mk, _dt = naming.remap_with_guide(show["name"], parsed, guide)
+            parsed = _filter_parsed_tmdb(parsed, show)
             for season, ep, title, rel, size in parsed:
                 k = (season, ep)
                 if k not in have:
@@ -1020,8 +1102,30 @@ def _switch_source(show, platform, share_id, pwd, show_id=None):
 
     旧挂载先改名到 /追剧/_old_<id> 占位，新源验证失败会自动还原，
     避免洗版中途失败导致旧版本直接丢失。"""
-    old = alist.find_storage(show["mount_path"])
     old_mode = show.get("mode") or "share"
+    # 转存模式不依赖 QuarkShare 直挂：部分分享的子目录在 Alist 中列目录会超时，
+    # 直接把新分享增量转存到原 dest_fid，保留现有个人网盘挂载与已转存内容。
+    if old_mode == "transfer" and platform == "quark" and show.get("dest_fid"):
+        cookie = (alist.credentials() or {}).get("quark_cookie") or ""
+        if not cookie:
+            raise RuntimeError("没有可用的夸克网盘 cookie，无法换源")
+        quark.transfer_share(
+            cookie, share_id, show["name"],
+            on_log=lambda m: log(m, "INFO", show_id),
+            dest_fid=show["dest_fid"], passcode=pwd or "")
+        conn = get_db()
+        conn.execute("UPDATE shows SET platform=?, share_id=?, share_pwd=? WHERE id=?",
+                     (platform, share_id, pwd or "", show["id"]))
+        conn.commit()
+        conn.close()
+        show["platform"], show["share_id"], show["share_pwd"] = platform, share_id, pwd or ""
+        try:
+            alist.refresh(show["mount_path"])
+        except Exception as exc:
+            log(f"换源后刷新挂载缓存失败（跳过）: {exc}", "WARN", show_id)
+        log(f"自动订阅：已切换源 {platform} {share_id}（已转存到原有网盘目录）", "OK", show_id)
+        return show
+    old = alist.find_storage(show["mount_path"])
     old_tmp = None
     if old:
         old_tmp = f"{MOUNT_ROOT}/_old_{old['id']}"
@@ -1079,12 +1183,17 @@ def _switch_source(show, platform, share_id, pwd, show_id=None):
         raise
     # 新源已验证，回收旧版本
     if old:
-        if old_mode == "transfer" and old_tmp:
-            try:
-                n = alist.remove_contents(old_tmp)
-                log(f"洗版回收：旧转存目录已清除 {n} 项（网盘回收站）", "INFO", show_id)
-            except Exception as exc:
-                log(f"洗版回收失败（跳过）: {exc}", "WARN", show_id)
+        old_dest = show.get("dest_fid")
+        if old_mode == "transfer" and old_dest:
+            if _dest_refs(old_dest, show.get("id")):
+                log("洗版回收：旧转存目录仍被其他追剧项使用，跳过清理", "INFO", show_id)
+            else:
+                try:
+                    n = _purge_transfer_dest(old_dest, old_tmp if old_tmp else None,
+                                             show_id, "洗版转存目录")
+                    log(f"洗版回收：旧转存目录已清除 {n} 项（网盘回收站）", "INFO", show_id)
+                except Exception as exc:
+                    log(f"洗版回收失败（跳过）: {exc}", "WARN", show_id)
         try:
             alist.delete_storage(old["id"])
         except Exception as exc:
@@ -1099,8 +1208,8 @@ def _switch_source(show, platform, share_id, pwd, show_id=None):
     return show
 
 
-def _guide_mode():
-    """TMDB 集数对齐开关：环境变量 TMDB_GUIDE，或 /app/guide_mode 文件；默认 off。"""
+def _guide_mode(show=None):
+    """TMDB 集数对齐开关：显式 env/文件优先；已绑定 TMDB 的剧默认 auto。"""
     v = (os.environ.get("TMDB_GUIDE") or "").strip().lower()
     if not v:
         try:
@@ -1108,36 +1217,229 @@ def _guide_mode():
                 v = (f.read() or "").strip().lower()
         except OSError:
             v = ""
-    return v if v in ("off", "auto", "on") else "off"
+    if v in ("off", "auto", "on"):
+        return v
+    return "auto" if show and show.get("tmdb_id") else "off"
+
+
+def _netdisk_search_kw(show):
+    """网盘搜索名称：优先 search_kw，未填写时回退 TMDB 名称，再回退展示名。"""
+    return ((show.get("search_kw") or "").strip()
+            or (show.get("tmdb_name") or "").strip()
+            or (show.get("name") or "").strip())
+
+
+def _parse_tmdb_season(raw):
+    """解析手动选择的 TMDB 季号；空值表示不限定季，0 表示特别篇。"""
+    if raw is None or raw == "":
+        return None
+    try:
+        season = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("TMDB 季号必须是整数")
+    if season < 0 or season > 99:
+        raise ValueError("TMDB 季号需在 0-99 之间")
+    return season
+
+
+def _parse_tmdb_seasons(raw):
+    """解析多选季列表（JSON 数组或 Python list）。空值表示不限定季。"""
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            raise ValueError("TMDB 季列表格式不正确")
+    if not isinstance(raw, (list, tuple, set)):
+        raise ValueError("TMDB 季列表格式不正确")
+    out = set()
+    for value in raw:
+        if value is None or value == "":
+            continue
+        season = _parse_tmdb_season(value)
+        if season is not None:
+            out.add(season)
+    return sorted(out)
+
+
+def _parse_tmdb_episodes(raw):
+    """解析按季选择的集数：{季号: [集号, ...]}。"""
+    if raw is None or raw == "":
+        return {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (TypeError, ValueError):
+            raise ValueError("TMDB 集数格式不正确")
+    if not isinstance(raw, dict):
+        raise ValueError("TMDB 集数格式不正确")
+    out = {}
+    for key, values in raw.items():
+        if key is None or key == "":
+            continue
+        season = _parse_tmdb_season(key)
+        if season is None:
+            continue
+        if not isinstance(values, (list, tuple, set)):
+            raise ValueError("TMDB 集数格式不正确")
+        eps = set()
+        for value in values:
+            if value is None or value == "":
+                continue
+            try:
+                ep = int(value)
+            except (TypeError, ValueError):
+                raise ValueError("TMDB 集数必须是整数")
+            if ep < 1 or ep > 9999:
+                raise ValueError("TMDB 集数需在 1-9999 之间")
+            eps.add(ep)
+        if eps:
+            out[season] = sorted(eps)
+    return out
+
+
+def _normalize_tmdb_selection(seasons, episodes):
+    seasons = sorted(set(int(x) for x in (seasons or [])))
+    full = set(seasons)
+    episodes = {int(k): sorted(set(int(x) for x in v))
+                for k, v in (episodes or {}).items()
+                if int(k) not in full and v}
+    legacy = seasons[0] if len(seasons) == 1 and not episodes else None
+    return legacy, seasons, episodes
+
+
+def _tmdb_selection(show):
+    """读取订阅的选择：全项目 / 全季 / 指定集数。旧 tmdb_season 自动兼容。"""
+    try:
+        seasons = _parse_tmdb_seasons(show.get("tmdb_seasons"))
+        episodes = _parse_tmdb_episodes(show.get("tmdb_episodes"))
+    except ValueError:
+        seasons, episodes = [], {}
+    if not seasons and not episodes:
+        try:
+            legacy = _parse_tmdb_season(show.get("tmdb_season"))
+        except ValueError:
+            legacy = None
+        if legacy is not None:
+            seasons = [legacy]
+    full = set(seasons)
+    episodes = {k: v for k, v in episodes.items() if k not in full and v}
+    return {"all": not seasons and not episodes,
+            "seasons": sorted(seasons), "episodes": episodes}
+
+
+def _tmdb_selection_columns(seasons, episodes):
+    legacy, seasons, episodes = _normalize_tmdb_selection(seasons, episodes)
+    return (legacy,
+            json.dumps(seasons, ensure_ascii=False) if seasons else None,
+            json.dumps(episodes, ensure_ascii=False) if episodes else None)
+
+
+def _filter_parsed_tmdb(parsed, show):
+    sel = _tmdb_selection(show)
+    if sel["all"] or not parsed:
+        return parsed
+    full = set(sel["seasons"])
+    episodes = sel["episodes"]
+    out = []
+    for item in parsed:
+        try:
+            season, ep = int(item[0]), int(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if season in full or ep in episodes.get(season, ()):
+            out.append(item)
+    return out
+
+
+def _filter_guide_tmdb(guide, show):
+    sel = _tmdb_selection(show)
+    if sel["all"] or not guide:
+        return guide
+    full = set(sel["seasons"])
+    episodes = sel["episodes"]
+    out = {}
+    for season in sorted(full | set(episodes)):
+        if season not in guide:
+            continue
+        if season in full:
+            out[season] = guide[season]
+            continue
+        allowed = set(episodes.get(season, ()))
+        rows = [row for row in guide[season]
+                if row and int(row[0]) in allowed]
+        if rows:
+            out[season] = rows
+    return out
+
+
+def _target_tmdb_seasons(show, guide):
+    """当前选择涉及的季（特别篇 0 不参与缺季补源）。"""
+    sel = _tmdb_selection(show)
+    if sel["all"]:
+        return sorted(k for k in (guide or {}) if k != 0)
+    return sorted({s for s in sel["seasons"] if s != 0}
+                  | {s for s in sel["episodes"] if s != 0})
+
+
+def _show_full_guide(show):
+    """读取当前订阅的完整 TMDB 指南（不做用户选择过滤）。"""
+    if (show.get("kind") or "tv") == "movie":
+        return {}
+    tid = show.get("tmdb_id")
+    if not tid:
+        try:
+            hit = metadata.search_series(
+                (show.get("tmdb_name") or show.get("name") or "").strip(), kind="tv")
+            tid = hit.get("id") if hit else None
+        except Exception:
+            tid = None
+    if not tid:
+        return {}
+    try:
+        guide = metadata.tv_guide(int(tid))
+    except Exception:
+        return {}
+    return guide
+
+
+def _show_guide(show):
+    """读取当前订阅的 TMDB 指南，并按全剧 / 季 / 集数选择过滤。"""
+    return _filter_guide_tmdb(_show_full_guide(show), show)
 
 
 def resolve_auto(show, show_id=None):
-    """自动订阅：按名称搜索 PanSou，取发布时间最新且可用的源。"""
-    kw = _strip_book(show.get("search_kw") or show.get("name"))
-    kws = []
-    # TMDB 优先：拿官方剧名再搜；TMDB 没收录就按网盘资源名搜
+    """自动订阅：使用独立网盘搜索名称搜索 PanSou，取最新可用源。"""
+    custom_kw = (show.get("search_kw") or "").strip()
+    tmdb_name = (show.get("tmdb_name") or "").strip() or (show.get("name") or "").strip()
+    # TMDB 只负责元数据补全，不覆盖用户单独填写的网盘搜索名称。
     try:
-        _hit = metadata.search_series(show["name"], kind="tv")
+        _hit = metadata.search_series(tmdb_name, kind="tv")
         if _hit and (_hit.get("name") or "").strip():
             _tn = _hit["name"].strip()
-            if _tn and _tn != kw:
-                kws.append(_tn)
-                log(f"自动订阅：TMDB 命中「{_tn}」，用官方剧名搜索", "INFO", show_id)
+            if not show.get("tmdb_id") and _hit.get("id") and show_id:
+                try:
+                    conn = get_db()
+                    conn.execute("UPDATE shows SET tmdb_id=?, tmdb_name=? WHERE id=?",
+                                 (_hit.get("id"), _tn, show_id))
+                    conn.commit()
+                    conn.close()
+                except Exception:
+                    pass
+            tmdb_name = _tn or tmdb_name
+            log(f"自动订阅：TMDB 命中「{_tn}」", "INFO", show_id)
         if not _hit:
-            log("自动订阅：TMDB 未收录，按网盘资源名搜索", "INFO", show_id)
+            log("自动订阅：TMDB 未收录，继续按网盘搜索名称搜索", "INFO", show_id)
     except Exception:
         pass
-    if kw not in kws:
-        kws.append(kw)
+    kw = _strip_book(custom_kw or tmdb_name)
     data = {}
-    for _k in kws:
-        log(f"自动订阅：搜索「{_k}」", "INFO", show_id)
-        try:
-            data = pansou_search(_k)
-        except Exception as exc:
-            data = {}
-        if (data.get("results") or {}):
-            break
+    log(f"自动订阅：搜索「{kw}」", "INFO", show_id)
+    try:
+        data = pansou_search(kw)
+    except Exception:
+        data = {}
     cands = []
     for platform, items in (data.get("results") or {}).items():
         for it in items or []:
@@ -1148,6 +1450,8 @@ def resolve_auto(show, show_id=None):
     tried = 0
     for dt, platform, it in cands:
         if platform not in AUTO_PLATFORMS:
+            continue
+        if show.get("save_cloud") and platform != "quark":
             continue
         p, sid, pwd = parse_share_url(it.get("url") or "", it.get("password") or "")
         if not sid:
@@ -1214,7 +1518,7 @@ def _fmt_ts(ts):
 
 def optimize_auto(show, show_id=None, force=False):
     """自动选优：按各候选源里“最新文件时间”排序，集数作为约束，明显更新才切换。"""
-    kw = _strip_book(show.get("search_kw") or show.get("name"))
+    kw = _strip_book(_netdisk_search_kw(show))
     try:
         data = pansou_search(kw)
     except Exception as exc:
@@ -1482,6 +1786,16 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
         if show.get("auto") and not show.get("share_id"):
             resolve_auto(show, show_id)
             show = dict(show)
+        if show.get("save_cloud"):
+            if (show.get("platform") or "") != "quark":
+                raise RuntimeError("已勾选转存到自己网盘，但目前仅支持夸克分享转存")
+            if (show.get("mode") or "share") != "transfer" or not show.get("dest_fid"):
+                switch_to_transfer(show)
+                conn = get_db()
+                row = conn.execute("SELECT * FROM shows WHERE id=?", (show_id,)).fetchone()
+                conn.close()
+                if row:
+                    show = dict(row)
         show["storage_id"] = _ensure_storage(show)
         try:
             _probe_dead_sources(show, show_id)
@@ -1495,6 +1809,7 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                 if _ck:
                     quark.transfer_share(_ck, show["share_id"], show["name"],
                                          dest_fid=show["dest_fid"],
+                                         passcode=show.get("share_pwd") or "",
                                          on_log=lambda m: log(m, "INFO", show_id))
                     alist.refresh(show["mount_path"])
             except Exception as exc:
@@ -1577,12 +1892,10 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                         _rest.append(_it)
                 parsed = _rest
             # TMDB 集数对齐（可选开关 TMDB_GUIDE=off|auto|on；off 时完全沿用原文件名解析）
-            _gm = _guide_mode()
+            _gm = _guide_mode(show)
             if _gm in ("auto", "on") and kind == "tv":
                 try:
-                    _tid = show.get("tmdb_id")
-                    _hit = {"id": int(_tid)} if _tid else metadata.search_series(show["name"], kind="tv")
-                    _guide = metadata.tv_guide(_hit["id"]) if _hit else {}
+                    _guide = _show_full_guide(show)
                     if _guide:
                         _new, _mk, _dated = naming.remap_with_guide(show["name"], parsed, _guide)
                         _ok = _gm == "on" or (_dated >= 5 and _mk >= max(5, int(_dated * 0.4)))
@@ -1602,6 +1915,11 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                     _best[(p[0], p[1])] = p
                 parsed = list(_best.values())
                 log(f"手动集数绑定：{len(_mapped_items)} 个文件按手动映射写入", "INFO", show_id)
+            _before_filter = len(parsed)
+            parsed = _filter_parsed_tmdb(parsed, show)
+            _sel = _tmdb_selection(show)
+            if not _sel["all"] and len(parsed) != _before_filter:
+                log(f"TMDB 选择过滤：保留 {len(parsed)}/{_before_filter} 集", "INFO", show_id)
             # 沿用磁盘上已有文件路径（tidy 改成 TMDB 标题后，避免下次同步又写回源文件名）；
             # 同时记下每个旧 strm 当前指向的 URL、以及本次网盘清单的大小，用于清晰度替换判断。
             existing = {}
@@ -1611,7 +1929,8 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
                     raise RuntimeError("source changed, rebuild paths")
                 _root = f"{LIB_ROOT}/{naming.sanitize(show['name'])}"
                 _code, _out, _err = exec_script(
-                    "find " + q(_root) + " -name '*.strm' -print0 2>/dev/null | "
+                    "find " + q(_root) + " -path " + q(_root + "/.trash") +
+                    " -prune -o -name '*.strm' -print0 2>/dev/null | "
                     "while IFS= read -r -d '' f; do printf '%s|%s\\n' \"$f\" \"$(head -n 1 \"$f\" 2>/dev/null)\"; done | head -5000",
                     timeout=120)
                 for _line in (_out or "").splitlines():
@@ -1683,8 +2002,10 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
             _disk_seasons = {}
             for _k in existing:
                 _disk_seasons[_k[0]] = _disk_seasons.get(_k[0], 0) + 1
+            _target_seasons = set(_target_tmdb_seasons(show, _guide))
             _missing = sorted(s for s, n in _disk_seasons.items()
-                              if n >= 3 and _items_seasons.get(s, 0) == 0)
+                              if n >= 3 and _items_seasons.get(s, 0) == 0
+                              and (_sel["all"] or s in _target_seasons))
             if _missing:
                 _skip_cleanup = True
                 log(f"检测到缺季 {_missing}（磁盘有、当前源都没有），尝试自动补源", "WARN", show_id)
@@ -1730,7 +2051,10 @@ def _sync_show_inner(show_id, manual=False, _renewed=False):
             except Exception as exc:
                 log(f"集名称补全失败: {exc}", "WARN", show_id)
             _submit_job("enrich_after", {"emby_id": emby_id, "name": show["name"],
-                                         "tmdb_id": show.get("tmdb_id")},
+                                         "tmdb_id": show.get("tmdb_id"),
+                                         "tmdb_season": show.get("tmdb_season"),
+                                         "tmdb_seasons": show.get("tmdb_seasons"),
+                                         "tmdb_episodes": show.get("tmdb_episodes")},
                         dedup_key="enrich_after:%s" % emby_id,
                         paths=[os.path.join(LIB_ROOT, naming.sanitize(show["name"]))])
             _submit_job("labels", {"show_id": show_id, "emby_id": emby_id},
@@ -1952,40 +2276,104 @@ def api_shows():
     for r in rows:
         r.pop("files", None)
         r["share_url"] = share_url(r.get("platform"), r.get("share_id"), r.get("share_pwd"))
+        r["tmdb_selection"] = _tmdb_selection(r)
     return jsonify({"shows": rows, "state": _state})
 
 
 @app.route("/api/shows", methods=["POST"])
 def api_add():
     data = request.get_json(silent=True) or {}
-    name = (data.get("name") or "").strip()
+    # TMDB 名称必填；网盘搜索名称可选，留空时回退到最终的 TMDB 名称。
+    tmdb_name = (data.get("tmdb_name") or data.get("name") or "").strip()
+    name = tmdb_name
+    search_kw_raw = (data.get("search_kw") or "").strip()
+    try:
+        tmdb_id = int(data.get("tmdb_id") or 0) or None
+    except (TypeError, ValueError):
+        tmdb_id = None
+    if tmdb_name and not tmdb_id:
+        try:
+            hit = metadata.search_series(tmdb_name, kind="movie" if data.get("kind") == "movie" else "tv")
+            if hit and hit.get("id"):
+                tmdb_id = int(hit["id"])
+                tmdb_name = (hit.get("name") or hit.get("title") or tmdb_name).strip()
+                name = tmdb_name
+        except Exception:
+            pass
+    search_kw = search_kw_raw or name
     url = (data.get("url") or "").strip()
     pwd = (data.get("pwd") or "").strip()
     kind = data.get("kind") or "tv"
+    try:
+        if kind == "movie":
+            tmdb_season, tmdb_seasons, tmdb_episodes = None, [], {}
+        elif "tmdb_seasons" in data or "tmdb_episodes" in data:
+            tmdb_season, tmdb_seasons, tmdb_episodes = _normalize_tmdb_selection(
+                _parse_tmdb_seasons(data.get("tmdb_seasons")),
+                _parse_tmdb_episodes(data.get("tmdb_episodes")))
+        else:
+            tmdb_season = _parse_tmdb_season(data.get("tmdb_season"))
+            tmdb_seasons, tmdb_episodes = (
+                [tmdb_season] if tmdb_season is not None else []), {}
+    except ValueError as exc:
+        return jsonify({"ok": False, "msg": str(exc)}), 400
+    tmdb_season_col, tmdb_seasons_col, tmdb_episodes_col = _tmdb_selection_columns(
+        tmdb_seasons, tmdb_episodes)
     try:
         interval = max(1, min(1440, int(data.get("interval_min") or 10)))
     except (TypeError, ValueError):
         interval = 10
     auto = bool(data.get("auto"))
+    save_cloud = bool(data.get("save_cloud"))
     if not name:
-        return jsonify({"ok": False, "msg": "名称要填"}), 400
+        return jsonify({"ok": False, "msg": "TMDB 名称不能为空"}), 400
+    if not _tmdb_selection({"tmdb_season": tmdb_season_col,
+                            "tmdb_seasons": tmdb_seasons_col,
+                            "tmdb_episodes": tmdb_episodes_col})["all"] and not tmdb_id:
+        return jsonify({"ok": False, "msg": "请先匹配 TMDB 剧集，再选择季或集数"}), 400
     if not auto and not url:
-        return jsonify({"ok": False, "msg": "名称和链接都要填"}), 400
+        return jsonify({"ok": False, "msg": "TMDB 名称和分享链接都要填"}), 400
+    if save_cloud:
+        conn = get_db()
+        dup = conn.execute(
+            "SELECT name FROM shows WHERE save_cloud=1 AND name=? LIMIT 1", (name,)).fetchone()
+        conn.close()
+        if dup:
+            return jsonify({"ok": False, "msg": "已经有一条同名追剧在转存网盘，不会重复转存占空间"}), 400
     if auto:
+        if save_cloud and not (alist.credentials() or {}).get("quark_cookie"):
+            return jsonify({"ok": False, "msg": "没有配置夸克网盘 Cookie，无法转存到自己网盘"}), 400
         conn = get_db()
         cur = conn.execute(
             "INSERT INTO shows (name, platform, share_id, share_pwd, mount_path, kind, "
-            "enabled, interval_min, created_at, auto, search_kw, tidy) VALUES (?,?,?,?,?,?,1,?,?,1,?,1)",
-            (name, "", "", "", f"{SHARE_ROOT}/{naming.sanitize(name)}", kind, interval, now(), name))
+            "enabled, interval_min, created_at, auto, search_kw, tidy, save_cloud, tmdb_id, tmdb_name, "
+            "tmdb_season, tmdb_seasons, tmdb_episodes) "
+            "VALUES (?,?,?,?,?,?,1,?,?,1,?,1,?,?,?,?,?,?)",
+            (name, "", "", "", f"{SHARE_ROOT}/{naming.sanitize(name)}", kind, interval,
+             now(), search_kw or name, 1 if save_cloud else 0, tmdb_id, tmdb_name or None,
+             tmdb_season_col, tmdb_seasons_col, tmdb_episodes_col))
         sid = cur.lastrowid
         conn.commit()
         conn.close()
-        log(f"新增自动订阅「{name}」（按名称搜索网盘资源）", "INFO", sid)
+        log(f"新增自动订阅「{name}」（按名称搜索网盘资源{'，转存到自己网盘' if save_cloud else ''}）", "INFO", sid)
         submit_sync(sid)
         return jsonify({"ok": True, "id": sid})
     platform, share_id, pwd2 = parse_share_url(url, pwd)
     if not share_id:
         return jsonify({"ok": False, "msg": "无法识别分享链接"}), 400
+    if save_cloud and platform != "quark":
+        return jsonify({"ok": False, "msg": "目前仅支持夸克分享转存到自己网盘"}), 400
+    if save_cloud and not (alist.credentials() or {}).get("quark_cookie"):
+        return jsonify({"ok": False, "msg": "没有配置夸克网盘 Cookie，无法转存到自己网盘"}), 400
+    if save_cloud:
+        conn = get_db()
+        dup = conn.execute(
+            "SELECT name FROM shows WHERE platform=? AND share_id=? AND share_id!='' "
+            "AND (mode='transfer' OR save_cloud=1) LIMIT 1",
+            (platform, share_id)).fetchone()
+        conn.close()
+        if dup:
+            return jsonify({"ok": False, "msg": "这个分享已经转存或正在转存（追剧「%s」），不会重复转存" % dup["name"]}), 400
     if platform == "quark":
         ok, title, count, err = quark.probe_share(share_id, pwd or pwd2)
         if not ok:
@@ -1996,14 +2384,84 @@ def api_add():
     conn = get_db()
     cur = conn.execute(
         "INSERT INTO shows (name, platform, share_id, share_pwd, mount_path, kind, "
-        "enabled, interval_min, created_at, tidy) VALUES (?,?,?,?,?,?,1,?,?,1)",
-        (name, platform, share_id, pwd or pwd2, mount_path, kind, interval, now()))
+        "enabled, interval_min, created_at, tidy, save_cloud, search_kw, tmdb_id, tmdb_name, "
+        "tmdb_season, tmdb_seasons, tmdb_episodes) VALUES (?,?,?,?,?,?,1,?,?,1,?,?,?,?,?,?,?)",
+        (name, platform, share_id, pwd or pwd2, mount_path, kind, interval, now(),
+         1 if save_cloud else 0, search_kw or None, tmdb_id, tmdb_name or None,
+         tmdb_season_col, tmdb_seasons_col, tmdb_episodes_col))
     sid = cur.lastrowid
     conn.commit()
     conn.close()
-    log(f"新增追剧「{name}」({platform}) {url}", "INFO", sid)
+    log(f"新增追剧「{name}」({platform}) {url}{' [转存网盘]' if save_cloud else ''}", "INFO", sid)
     submit_sync(sid)
     return jsonify({"ok": True, "id": sid})
+
+
+@app.route("/api/tmdb/candidates")
+def api_tmdb_candidates():
+    """按用户输入返回 TMDB 候选；只推荐，不在未确认前写入订阅。"""
+    kw = (request.args.get("kw") or "").strip()
+    kind = "movie" if (request.args.get("kind") or "tv") == "movie" else "tv"
+    if not kw:
+        return jsonify({"ok": False, "msg": "请输入剧名后再匹配"}), 400
+    if not metadata.tmdb_configured():
+        return jsonify({"ok": False, "msg": "尚未配置 TMDB API Key，请先到设置 → TMDB 元数据填写"}), 503
+    try:
+        items = metadata.search_tv_list(kw, kind, 8)
+    except Exception as exc:
+        return jsonify({"ok": False, "msg": f"TMDB 搜索失败：{exc}"}), 502
+    norm = metadata._norm(kw)
+    for item in items:
+        titles = [metadata._norm(item.get("name") or ""), metadata._norm(item.get("original") or "")]
+        item["match"] = "exact" if norm in titles else ("close" if norm and any(norm in title or title in norm for title in titles if title) else "candidate")
+    return jsonify({"ok": True, "items": items, "recommended": next((x for x in items if x["match"] == "exact"), items[0] if items else None)})
+
+
+@app.route("/api/tmdb/series/<int:tid>")
+def api_tmdb_series(tid):
+    """返回 TMDB 剧集详情和可选择的季，供匹配弹层展开选择。"""
+    if not metadata.tmdb_configured():
+        return jsonify({"ok": False, "msg": "尚未配置 TMDB API Key，请先到设置 → TMDB 元数据填写"}), 503
+    try:
+        item = metadata.series_detail(tid)
+    except Exception as exc:
+        return jsonify({"ok": False, "msg": f"TMDB 详情获取失败：{exc}"}), 502
+    if not item:
+        return jsonify({"ok": False, "msg": "TMDB 中未找到该剧集"}), 404
+    return jsonify({"ok": True, "item": item})
+
+
+@app.route("/api/tmdb/series/<int:tid>/season/<int:season>")
+def api_tmdb_season(tid, season):
+    """返回某一季的分集清单，供前端展开勾选具体集数。"""
+    if not metadata.tmdb_configured():
+        return jsonify({"ok": False, "msg": "尚未配置 TMDB API Key，请先到设置 → TMDB 元数据填写"}), 503
+    if season < 0 or season > 99:
+        return jsonify({"ok": False, "msg": "季号不合法"}), 400
+    try:
+        data = metadata.season_full(tid, season)
+    except Exception as exc:
+        return jsonify({"ok": False, "msg": f"TMDB 分集获取失败：{exc}"}), 502
+    if not data:
+        return jsonify({"ok": False, "msg": "TMDB 中未找到该季"}), 404
+    episodes = []
+    for item in data.get("episodes") or []:
+        try:
+            num = int(item.get("episode_number") or 0)
+        except (TypeError, ValueError):
+            continue
+        if num < 1:
+            continue
+        episodes.append({
+            "episode_number": num,
+            "name": item.get("name") or "",
+            "air_date": item.get("air_date") or "",
+            "overview": item.get("overview") or "",
+        })
+    episodes.sort(key=lambda x: x["episode_number"])
+    return jsonify({"ok": True, "season": season,
+                    "name": data.get("name") or "",
+                    "episodes": episodes})
 
 
 @app.route("/api/shows/<int:sid>/interval", methods=["POST"])
@@ -2041,14 +2499,16 @@ def api_bind_candidates(sid):
     if not show:
         return jsonify({"ok": False, "msg": "没有这部剧"}), 404
     show = dict(show)
-    kw = (request.args.get("kw") or "").strip() or (show.get("name") or "")
+    kw = (request.args.get("kw") or "").strip()
     if typ == "tmdb":
+        kw = kw or (show.get("tmdb_name") or show.get("name") or "")
         kind = "movie" if (show.get("kind") or "tv") == "movie" else "tv"
         try:
             items = metadata.search_tv_list(kw, kind, 10)
         except Exception as exc:
             return jsonify({"ok": False, "msg": f"TMDB 搜索失败：{exc}"}), 502
         return jsonify({"ok": True, "items": items})
+    kw = kw or _netdisk_search_kw(show)
     types = request.args.get("types") or "quark,aliyun,115"
     try:
         data = pansou_search(kw, types)
@@ -2088,27 +2548,60 @@ def api_bind(sid):
     old_mode = show.get("mode") or "share"
     old_fid = show.get("dest_fid")
     tid = int(tmdb.get("id") or 0) or None
+    try:
+        if (show.get("kind") or "tv") == "movie":
+            tmdb_season, tmdb_seasons, tmdb_episodes = None, [], {}
+        elif "tmdb_seasons" in tmdb or "tmdb_episodes" in tmdb:
+            tmdb_season, tmdb_seasons, tmdb_episodes = _normalize_tmdb_selection(
+                _parse_tmdb_seasons(tmdb.get("tmdb_seasons")),
+                _parse_tmdb_episodes(tmdb.get("tmdb_episodes")))
+        elif "tmdb_seasons" in data or "tmdb_episodes" in data:
+            tmdb_season, tmdb_seasons, tmdb_episodes = _normalize_tmdb_selection(
+                _parse_tmdb_seasons(data.get("tmdb_seasons")),
+                _parse_tmdb_episodes(data.get("tmdb_episodes")))
+        else:
+            season_val = tmdb.get("season_number")
+            if season_val is None:
+                season_val = tmdb.get("tmdb_season")
+            if season_val is None:
+                season_val = data.get("tmdb_season")
+            tmdb_season = _parse_tmdb_season(season_val)
+            tmdb_seasons = [tmdb_season] if tmdb_season is not None else []
+            tmdb_episodes = {}
+    except ValueError as exc:
+        return jsonify({"ok": False, "msg": str(exc)}), 400
+    tmdb_season_col, tmdb_seasons_col, tmdb_episodes_col = _tmdb_selection_columns(
+        tmdb_seasons, tmdb_episodes)
+    if not _tmdb_selection({"tmdb_season": tmdb_season_col,
+                            "tmdb_seasons": tmdb_seasons_col,
+                            "tmdb_episodes": tmdb_episodes_col})["all"] and not tid:
+        return jsonify({"ok": False, "msg": "请先匹配 TMDB 剧集，再选择季或集数"}), 400
     defer = bool(data.get("defer"))
     conn.execute("DELETE FROM episode_map WHERE show_id=?", (sid,))
     conn.execute(
         "UPDATE shows SET platform=?, share_id=?, share_pwd=?, enabled=1, "
         "needs_rebuild=1, mode='share', storage_id=NULL, dest_fid=NULL, "
-        "tmdb_id=?, tmdb_name=? WHERE id=?",
+        "tmdb_id=?, tmdb_name=?, tmdb_season=?, tmdb_seasons=?, tmdb_episodes=? WHERE id=?",
         (platform, share_id, pwd or pwd2, tid,
-         (tmdb.get("name") or "").strip() or None, sid))
+         (tmdb.get("name") or "").strip() or None, tmdb_season_col,
+         tmdb_seasons_col, tmdb_episodes_col, sid))
     conn.commit()
     conn.close()
+    if old_mode == "transfer" and old_fid:
+        if _dest_refs(old_fid, sid):
+            log("手动绑定：旧转存目录仍被其他追剧项使用，跳过清理", "INFO", sid)
+        else:
+            try:
+                old_path = show.get("mount_path") or ""
+                n = _purge_transfer_dest(old_fid, old_path, sid, "手动绑定旧转存目录")
+                log(f"手动绑定：已清理旧转存目录 {n} 项", "INFO", sid)
+            except Exception as exc:
+                log(f"手动绑定：清理旧转存目录失败: {str(exc)[:120]}", "WARN", sid)
     try:
         if old_storage:
             alist.delete_storage(old_storage)
     except Exception as exc:
         log(f"旧挂载删除失败（继续绑定）: {exc}", "WARN", sid)
-    if old_mode == "transfer" and old_fid:
-        try:
-            n = alist.remove_contents(old_fid)
-            log(f"手动绑定：已清理旧转存目录 {n} 项", "INFO", sid)
-        except Exception:
-            pass
     log(f"手动绑定：{platform} {share_id}，TMDB「{tmdb.get('name') or (tid or '-')}」", "OK", sid)
     if defer:
         return jsonify({"ok": True, "msg": "已保存，请设置集数映射"})
@@ -2130,15 +2623,11 @@ def _episode_plan(show):
         seen.add(u)
         uniq.append(it)
     parsed = uniq
-    guide = {}
-    tid = show.get("tmdb_id")
-    if tid and _guide_mode() != "off":
-        try:
-            guide = metadata.tv_guide(int(tid))
-        except Exception:
-            guide = {}
-    if guide:
-        parsed, _mk, _dated = naming.remap_with_guide(show["name"], parsed, guide)
+    full_guide = _show_full_guide(show) if _guide_mode(show) != "off" else {}
+    if full_guide:
+        parsed, _mk, _dated = naming.remap_with_guide(show["name"], parsed, full_guide)
+    parsed = _filter_parsed_tmdb(parsed, show)
+    guide = _filter_guide_tmdb(full_guide, show)
     auto = {}
     for p in parsed:
         auto[p[3]] = [int(p[0]), int(p[1])]
@@ -2255,7 +2744,9 @@ def api_sources_del(sid, srcid):
 
 @app.route("/api/shows/<int:sid>", methods=["DELETE"])
 def api_del(sid):
-    """彻底删除：Emby 剧集条目 + 磁盘 strm 目录 + Alist 挂载 + 数据库记录。"""
+    """默认只移除订阅配置；外部资源清理必须由调用方显式请求。"""
+    body = request.get_json(silent=True) or {}
+    cleanup_resources = body.get("cleanup_resources") is True
     conn = get_db()
     show = conn.execute("SELECT * FROM shows WHERE id=?", (sid,)).fetchone()
     conn.close()
@@ -2263,6 +2754,13 @@ def api_del(sid):
         return jsonify({"ok": False, "msg": "不存在"}), 404
     show = dict(show)
     name = show.get("name") or ""
+    if not cleanup_resources:
+        conn = get_db()
+        conn.execute("DELETE FROM shows WHERE id=?", (sid,))
+        conn.commit()
+        conn.close()
+        log(f"已移除追剧配置「{name}」，外部媒体与网盘资源保持不变", "INFO", sid)
+        return jsonify({"ok": True, "removed": ["订阅配置"], "preserved": ["Emby 媒体", "STRM 目录", "Alist 挂载", "网盘转存"]})
     target = f"{LIB_ROOT}/{naming.sanitize(name)}"
     done = []
     # 1) Emby 条目：删除条目时 Emby 会连带删掉该剧目录下的 strm/nfo
@@ -2286,6 +2784,19 @@ def api_del(sid):
         done.append("strm 目录")
     except Exception as exc:
         log(f"删除目录 {target} 失败: {exc}", "WARN", sid)
+    # 2.5) 自己网盘的转存目录（没有其他追剧项共用时才清理）
+    dest_fid = show.get("dest_fid")
+    if dest_fid:
+        if _dest_refs(dest_fid, sid):
+            log("删除追剧：转存目录仍被其他追剧项使用，未清理网盘文件", "INFO", sid)
+        else:
+            try:
+                n = _purge_transfer_dest(dest_fid, show.get("mount_path"), sid)
+                if n:
+                    done.append("网盘转存")
+                log(f"删除追剧：已清理网盘转存目录（{n} 项）", "INFO", sid)
+            except Exception as exc:
+                log(f"删除追剧：清理网盘转存目录失败: {str(exc)[:120]}", "WARN", sid)
     # 3) Alist 挂载
     if show.get("storage_id"):
         try:
@@ -2361,7 +2872,34 @@ def api_edit(sid):
     show = dict(row)
     conn.close()
     old_name = show.get("name")
-    name = (body.get("name") or "").strip()
+    # TMDB 名称用于页面展示和匹配；网盘搜索名称独立保存，留空时回退到 TMDB 名称。
+    tmdb_name = (body.get("tmdb_name") or body.get("name") or "").strip()
+    name = tmdb_name
+    if ("tmdb_name" in body or "name" in body) and not tmdb_name:
+        return jsonify({"ok": False, "error": "TMDB 名称不能为空"}), 400
+    search_kw_supplied = "search_kw" in body
+    search_kw_raw = (body.get("search_kw") or "").strip() if search_kw_supplied else ""
+    try:
+        tmdb_id = int(body.get("tmdb_id") or 0) or None
+    except (TypeError, ValueError):
+        tmdb_id = None
+    selection_supplied = "tmdb_seasons" in body or "tmdb_episodes" in body
+    season_supplied = "tmdb_season" in body
+    new_selection = None
+    try:
+        if (show.get("kind") or "tv") == "movie":
+            if selection_supplied or season_supplied:
+                new_selection = _normalize_tmdb_selection([], {})
+        elif selection_supplied:
+            new_selection = _normalize_tmdb_selection(
+                _parse_tmdb_seasons(body.get("tmdb_seasons")),
+                _parse_tmdb_episodes(body.get("tmdb_episodes")))
+        elif season_supplied:
+            old_season = _parse_tmdb_season(body.get("tmdb_season"))
+            new_selection = _normalize_tmdb_selection(
+                [old_season] if old_season is not None else [], {})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
     auto_on = bool(body.get("auto")) if body.get("auto") is not None else bool(show.get("auto"))
     url = (body.get("url") or "").strip()
     pwd = (body.get("pwd") or "").strip()
@@ -2378,10 +2916,43 @@ def api_edit(sid):
         updates["auto"] = 1 if auto_on else 0
     if body.get("tidy") is not None:
         updates["tidy"] = 1 if body.get("tidy") else 0
-    if name and name != show.get("name"):
-        updates["name"] = name
-    if auto_on and (name or show.get("search_kw")):
-        updates["search_kw"] = name or show.get("search_kw")
+    if tmdb_name:
+        if tmdb_name != show.get("name"):
+            updates["name"] = tmdb_name
+        if tmdb_name != (show.get("tmdb_name") or ""):
+            updates["tmdb_name"] = tmdb_name
+        if search_kw_supplied:
+            updates["search_kw"] = search_kw_raw or tmdb_name
+        elif not (show.get("search_kw") or "").strip():
+            updates["search_kw"] = tmdb_name
+    if tmdb_name and "tmdb_id" in body:
+        updates["tmdb_id"] = tmdb_id
+    if tmdb_name and tmdb_id is None and (
+            "tmdb_id" in body or tmdb_name != old_name
+            or tmdb_name != (show.get("tmdb_name") or "")):
+        try:
+            hit = metadata.search_series(tmdb_name, kind="movie" if show.get("kind") == "movie" else "tv")
+            if hit and hit.get("id"):
+                updates["tmdb_id"] = int(hit["id"])
+        except Exception:
+            pass
+    effective_tid = updates.get("tmdb_id", show.get("tmdb_id"))
+    if new_selection is not None:
+        sel_cols = _tmdb_selection_columns(new_selection[1], new_selection[2])
+        next_sel = _tmdb_selection({"tmdb_season": sel_cols[0],
+                                    "tmdb_seasons": sel_cols[1],
+                                    "tmdb_episodes": sel_cols[2]})
+        if not next_sel["all"] and not effective_tid:
+            return jsonify({"ok": False, "error": "请先匹配 TMDB 剧集，再选择季或集数"}), 400
+        if next_sel != _tmdb_selection(show):
+            updates["needs_rebuild"] = 1
+        updates["tmdb_season"] = sel_cols[0]
+        updates["tmdb_seasons"] = sel_cols[1]
+        updates["tmdb_episodes"] = sel_cols[2]
+    elif "tmdb_id" in body and (tmdb_id or None) != (show.get("tmdb_id") or None):
+        updates["tmdb_season"] = None
+        updates["tmdb_seasons"] = None
+        updates["tmdb_episodes"] = None
     if updates:
         sets = ",".join(f"{k}=?" for k in updates)
         conn = get_db()
@@ -2694,8 +3265,14 @@ def api_backup_verify():
 
 
 
-def _enrich_after(emby_id, name, tmdb_id=None):
+def _enrich_after(emby_id, name, tmdb_id=None, tmdb_season=None,
+                  tmdb_seasons=None, tmdb_episodes=None):
     """新剧入库后补 TMDB 元数据（后台、best-effort）。"""
+    sel = _tmdb_selection({"tmdb_season": tmdb_season,
+                           "tmdb_seasons": tmdb_seasons,
+                           "tmdb_episodes": tmdb_episodes})
+    seasons_arg = None if sel["all"] else sel["seasons"]
+    episodes_arg = None if sel["all"] else sel["episodes"]
     try:
         token, uid = enrich.login()
         if not token:
@@ -2703,7 +3280,9 @@ def _enrich_after(emby_id, name, tmdb_id=None):
         meta = enrich.M.EmbyMeta(token=token, uid=uid)
         s = meta.get_json(f"/emby/Users/{uid}/Items/{emby_id}", timeout=60) or {}
         s.setdefault("Name", name)
-        enrich.enrich_one(meta, uid, s, with_episodes=True, tmdb_id=tmdb_id)
+        enrich.enrich_one(meta, uid, s, with_episodes=True, tmdb_id=tmdb_id,
+                          season=tmdb_season, seasons=seasons_arg,
+                          episodes=episodes_arg)
         log(f"元数据已补全: {name}", "INFO")
     except Exception as exc:
         log(f"补元数据失败 {name}: {exc}", "WARN")
@@ -2737,55 +3316,275 @@ def api_enrich():
                         "job": got}), 409
     return jsonify({"ok": True, "msg": "已提交补元数据任务", "job": got})
 
-# ---------------------------------------------------------------- 影视同步（并入原 strm-sync）
+# ---------------------------------------------------------------- 媒体来源管理
+def _source_or_404(sid):
+    conn = get_db()
+    row = conn.execute("SELECT * FROM media_sources WHERE id=?", (sid,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def _source_job_response(got):
+    if got is None:
+        return None
+    if got.get("rejected"):
+        return jsonify({"ok": False, "msg": got.get("msg") or "任务中心不可用"}), 503
+    return jsonify({"ok": True, "job": got, "dedup": bool(got.get("dedup"))})
+
+
+@app.route("/api/sources", methods=["GET"])
+def api_media_sources():
+    data = folders.list_sources(DB_PATH)
+    try:
+        data["conflicts"] = folders.list_source_conflicts(DB_PATH).get("conflicts", [])
+    except Exception:
+        data["conflicts"] = []
+    return jsonify(data)
+
+
+@app.route("/api/sources/create", methods=["POST"])
+def api_media_source_create():
+    body = request.get_json(silent=True) or {}
+    r = folders.save_source(DB_PATH, body)
+    if not r.get("ok"):
+        return jsonify(r), r.get("status", 400)
+    conn = get_db()
+    row = conn.execute("SELECT * FROM media_sources WHERE id=?", (r["id"],)).fetchone()
+    out = folders._source_public(conn, row) if row else None
+    conn.close()
+    return jsonify({"ok": True, "id": r["id"], "source": out})
+
+
+@app.route("/api/sources/<int:sid>", methods=["POST"])
+def api_media_source_update(sid):
+    body = request.get_json(silent=True) or {}
+    r = folders.save_source(DB_PATH, body, sid=sid)
+    if not r.get("ok"):
+        return jsonify(r), r.get("status", 400)
+    conn = get_db()
+    row = conn.execute("SELECT * FROM media_sources WHERE id=?", (sid,)).fetchone()
+    out = folders._source_public(conn, row) if row else None
+    conn.close()
+    return jsonify({"ok": True, "source": out})
+
+
+@app.route("/api/sources/<int:sid>/toggle", methods=["POST"])
+def api_media_source_toggle(sid):
+    body = request.get_json(silent=True) or {}
+    val = 1 if body.get("enabled", True) else 0
+    conn = get_db()
+    cur = conn.execute("UPDATE media_sources SET enabled=?, updated_at=? WHERE id=?",
+                       (val, now(), sid))
+    conn.commit()
+    conn.close()
+    if not cur.rowcount:
+        return jsonify({"ok": False, "msg": "来源不存在"}), 404
+    return jsonify({"ok": True, "enabled": val})
+
+
+@app.route("/api/sources/<int:sid>/interval", methods=["POST"])
+def api_media_source_interval(sid):
+    body = request.get_json(silent=True) or {}
+    try:
+        val = int(body.get("interval_min"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "msg": "间隔必须是整数分钟"}), 400
+    if not 5 <= val <= 1440:
+        return jsonify({"ok": False, "msg": "间隔范围 5–1440 分钟"}), 400
+    conn = get_db()
+    cur = conn.execute("UPDATE media_sources SET interval_min=?, updated_at=? WHERE id=?",
+                       (val, now(), sid))
+    conn.commit()
+    conn.close()
+    if not cur.rowcount:
+        return jsonify({"ok": False, "msg": "来源不存在"}), 404
+    return jsonify({"ok": True, "interval_min": val})
+
+
+@app.route("/api/sources/<int:sid>/delete", methods=["POST"])
+def api_media_source_delete(sid):
+    r = folders.delete_source(DB_PATH, sid)
+    if not r.get("ok"):
+        return jsonify(r), r.get("status", 400)
+    return jsonify(r)
+
+
+@app.route("/api/sources/<int:sid>/sync", methods=["POST"])
+def api_media_source_sync(sid):
+    if not _source_or_404(sid):
+        return jsonify({"ok": False, "msg": "来源不存在"}), 404
+    body = request.get_json(silent=True) or {}
+    got = folders.submit_source(DB_PATH, sid, forced=bool(body.get("forced")))
+    if got is None:  # 未执行 bootstrap 的测试/独立脚本：保持旧行为
+        if _state.get("bootstrap_done"):
+            st = _task_center_state()
+            return jsonify({"ok": False, "msg": "任务中心不可用: %s" % (st.get("error") or "未初始化")}), 503
+        threading.Thread(target=folders.run_source, args=(DB_PATH, sid), daemon=True).start()
+        return jsonify({"ok": True})
+    return _source_job_response(got)
+
+
+@app.route("/api/sources/sync", methods=["POST"])
+def api_media_sources_sync():
+    conn = get_db()
+    ids = [r["id"] for r in conn.execute(
+        "SELECT id FROM media_sources WHERE enabled=1 ORDER BY id").fetchall()]
+    conn.close()
+    if task_manager.get() is None and _state.get("bootstrap_done"):
+        st = _task_center_state()
+        return jsonify({"ok": False, "msg": "任务中心不可用: %s" % (st.get("error") or "未初始化")}), 503
+    results = []
+    rejected = 0
+    for sid in ids:
+        got = folders.submit_source(DB_PATH, sid)
+        if got is None:
+            folders.run_source(DB_PATH, sid)
+        elif got.get("rejected"):
+            rejected += 1
+        else:
+            results.append(got)
+    if rejected:
+        return jsonify({"ok": False, "msg": "任务中心不可用，%d 个来源任务未入队" % rejected,
+                        "jobs": results}), 503
+    return jsonify({"ok": True, "count": len(ids), "jobs": results})
+
+
+@app.route("/api/sources/test", methods=["POST"])
+def api_media_source_test_new():
+    body = request.get_json(silent=True) or {}
+    cfg = body.get("source") if isinstance(body.get("source"), dict) else body
+    return jsonify(folders.test_source_config(cfg))
+
+
+@app.route("/api/sources/<int:sid>/test", methods=["POST"])
+def api_media_source_test(sid):
+    row = _source_or_404(sid)
+    if not row:
+        return jsonify({"ok": False, "msg": "来源不存在"}), 404
+    body = request.get_json(silent=True) or {}
+    cfg = dict(row)
+    if body:
+        cfg.update(body)
+    return jsonify(folders.test_source_config(cfg))
+
+
+@app.route("/api/sources/<int:sid>/preview", methods=["POST"])
+def api_media_source_preview(sid):
+    rid = int(sid)
+    if not _source_or_404(rid):
+        return jsonify({"ok": False, "msg": "来源不存在"}), 404
+    out = folders.preview_source(DB_PATH, rid)
+    if not out.get("ok"):
+        return jsonify(out), out.get("status", 400)
+    return jsonify(out)
+
+
+@app.route("/api/sources/conflicts", methods=["GET"])
+def api_media_source_conflicts():
+    return jsonify(folders.list_source_conflicts(DB_PATH))
+
+
+@app.route("/api/source-logs", methods=["GET"])
+@app.route("/api/sources/logs", methods=["GET"])
+def api_media_source_logs():
+    limit = _int_arg("limit", 50, 1, 200)
+    sid_arg = (request.args.get("source_id") or "").strip()
+    conn = get_db()
+    try:
+        if sid_arg:
+            try:
+                sid = int(sid_arg)
+            except ValueError:
+                return jsonify({"ok": False, "msg": "source_id 必须是整数"}), 400
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM media_source_logs WHERE source_id=? ORDER BY id DESC LIMIT ?",
+                (sid, limit)).fetchall()]
+        else:
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM media_source_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+    finally:
+        conn.close()
+    for r in rows:
+        try:
+            r["details"] = json.loads(r.get("details") or "[]")
+        except Exception:
+            r["details"] = []
+    return jsonify({"logs": rows})
+
+
+# ---------- 旧 /api/folders 兼容层（字段映射到 Alist 类型 media_sources） ----------
+def _resolve_legacy_folder(conn, fid):
+    row = conn.execute("SELECT * FROM media_sources WHERE legacy_folder_id=?", (fid,)).fetchone()
+    if row:
+        return dict(row)
+    row = conn.execute("SELECT * FROM media_sources WHERE id=? AND source_type='alist'",
+                       (fid,)).fetchone()
+    if row:
+        return dict(row)
+    return folders._resolve_source_for_folder(conn, fid)
+
+
+def _legacy_folder_row(conn, row):
+    r = folders._source_public(conn, row)
+    return {
+        "id": r.get("legacy_folder_id") or r["id"],
+        "source_id": r["id"],
+        "alist_path": r.get("source_root") or "",
+        "target_path": r.get("target_path") or "",
+        "library": r.get("library") or "",
+        "enabled": r.get("enabled"),
+        "interval_min": r.get("interval_min"),
+        "last_sync": r.get("last_sync") or "",
+        "last_msg": r.get("last_msg") or "",
+        "last_new": r.get("last_new") or 0,
+        "next_sync": r.get("next_sync") or "",
+        "created_at": r.get("created_at") or "",
+    }
+
+
 @app.route("/api/folders", methods=["GET"])
 def api_folders():
     conn = get_db()
-    rows = [dict(r) for r in conn.execute("SELECT * FROM folders ORDER BY id").fetchall()]
-    for r in rows:
-        r["next_sync"] = ""
-        if r["last_sync"]:
-            try:
-                lt = datetime.strptime(r["last_sync"], "%Y-%m-%d %H:%M:%S")
-                r["next_sync"] = (lt + timedelta(minutes=int(r["interval_min"] or 120))
-                                  ).strftime("%m-%d %H:%M")
-            except ValueError:
-                pass
+    rows = []
+    for row in conn.execute(
+            "SELECT * FROM media_sources WHERE source_type='alist' ORDER BY id").fetchall():
+        rows.append(_legacy_folder_row(conn, row))
     conn.close()
     return jsonify({"folders": rows, "running": folders._state["running"]})
 
 
 @app.route("/api/folders/<int:fid>/sync", methods=["POST"])
 def api_folder_sync(fid):
-    got = folders.submit_folder(DB_PATH, fid)
-    if got is None:  # 未执行 bootstrap 的测试/独立脚本：保持旧行为
+    conn = get_db()
+    src = _resolve_legacy_folder(conn, fid)
+    conn.close()
+    if not src:
+        return jsonify({"ok": False, "msg": "目录不存在"}), 404
+    got = folders.submit_source(DB_PATH, src["id"])
+    if got is None:
         if _state.get("bootstrap_done"):
             st = _task_center_state()
             return jsonify({"ok": False, "msg": "任务中心不可用: %s" % (st.get("error") or "未初始化")}), 503
-        if folders._state["running"]:
-            return jsonify({"ok": False, "msg": "已有影视同步在跑"}), 409
-        threading.Thread(target=folders.run_folder, args=(DB_PATH, fid), daemon=True).start()
+        threading.Thread(target=folders.run_source, args=(DB_PATH, src["id"]), daemon=True).start()
         return jsonify({"ok": True})
-    if got.get("rejected"):
-        return jsonify({"ok": False, "msg": got.get("msg") or "任务中心不可用"}), 503
-    return jsonify({"ok": True, "job": got})
+    return _source_job_response(got)
 
 
 @app.route("/api/folders/sync", methods=["POST"])
 def api_folders_sync():
     conn = get_db()
     ids = [r["id"] for r in conn.execute(
-        "SELECT id FROM folders WHERE enabled=1 ORDER BY id").fetchall()]
+        "SELECT id FROM media_sources WHERE enabled=1 AND source_type='alist' ORDER BY id").fetchall()]
     conn.close()
-    results = []
-    rejected = 0
     if task_manager.get() is None and _state.get("bootstrap_done"):
         st = _task_center_state()
         return jsonify({"ok": False, "msg": "任务中心不可用: %s" % (st.get("error") or "未初始化")}), 503
-    for fid in ids:
-        got = folders.submit_folder(DB_PATH, fid)
+    results = []
+    rejected = 0
+    for sid in ids:
+        got = folders.submit_source(DB_PATH, sid)
         if got is None:
-            folders.run_folder(DB_PATH, fid)
+            folders.run_source(DB_PATH, sid)
         elif got.get("rejected"):
             rejected += 1
         else:
@@ -2801,7 +3600,12 @@ def api_folder_toggle(fid):
     body = request.get_json(silent=True) or {}
     val = 1 if body.get("enabled", True) else 0
     conn = get_db()
-    conn.execute("UPDATE folders SET enabled=? WHERE id=?", (val, fid))
+    src = _resolve_legacy_folder(conn, fid)
+    if not src:
+        conn.close()
+        return jsonify({"ok": False, "msg": "目录不存在"}), 404
+    conn.execute("UPDATE media_sources SET enabled=?, updated_at=? WHERE id=?",
+                 (val, now(), src["id"]))
     conn.commit()
     conn.close()
     return jsonify({"ok": True, "enabled": val})
@@ -2809,95 +3613,69 @@ def api_folder_toggle(fid):
 
 @app.route("/api/folders/<int:fid>", methods=["POST"])
 def api_folder_update(fid):
-    """编辑同步目录：alist_path / target_path / library / interval_min / enabled。"""
+    """旧编辑接口：alist_path 映射为 source_type=alist + source_root。"""
     body = request.get_json(silent=True) or {}
     conn = get_db()
-    row = conn.execute("SELECT * FROM folders WHERE id=?", (fid,)).fetchone()
-    if not row:
-        conn.close()
-        return jsonify({"ok": False, "msg": "目录不存在"}), 404
-    up = {}
-    ap = (body.get("alist_path") or "").strip()
-    if ap:
-        if not ap.startswith("/"):
-            conn.close()
-            return jsonify({"ok": False, "msg": "Alist 目录要以 / 开头"}), 400
-        up["alist_path"] = ap
-    tp = (body.get("target_path") or "").strip()
-    if tp:
-        if not tp.startswith("/"):
-            conn.close()
-            return jsonify({"ok": False, "msg": "目标目录要绝对路径"}), 400
-        up["target_path"] = tp
-    if "library" in body:
-        up["library"] = (body.get("library") or "").strip()
-    if "interval_min" in body:
-        try:
-            iv = int(body.get("interval_min"))
-        except (TypeError, ValueError):
-            conn.close()
-            return jsonify({"ok": False, "msg": "间隔必须是整数分钟"}), 400
-        if not 5 <= iv <= 1440:
-            conn.close()
-            return jsonify({"ok": False, "msg": "间隔范围 5–1440 分钟"}), 400
-        up["interval_min"] = iv
-    if "enabled" in body:
-        up["enabled"] = 1 if body.get("enabled") else 0
-    if up:
-        try:
-            conn.execute("UPDATE folders SET %s WHERE id=?" % ",".join(k + "=?" for k in up),
-                         (*up.values(), fid))
-        except sqlite3.IntegrityError:
-            conn.close()
-            return jsonify({"ok": False, "msg": "该 Alist 目录已存在"}), 409
-        conn.commit()
+    src = _resolve_legacy_folder(conn, fid)
     conn.close()
+    if not src:
+        return jsonify({"ok": False, "msg": "目录不存在"}), 404
+    update = {}
+    if "alist_path" in body:
+        ap = (body.get("alist_path") or "").strip()
+        if ap and not ap.startswith("/"):
+            return jsonify({"ok": False, "msg": "Alist 目录要以 / 开头"}), 400
+        if ap:
+            update["source_root"] = ap
+    for k in ("target_path", "library", "enabled", "interval_min"):
+        if k in body:
+            update[k] = body.get(k)
+    if "target_path" in update:
+        tp = str(update["target_path"] or "").strip()
+        if tp and not tp.startswith("/"):
+            return jsonify({"ok": False, "msg": "目标目录要绝对路径"}), 400
+        update["target_path"] = tp
+    r = folders.save_source(DB_PATH, update, sid=src["id"])
+    if not r.get("ok"):
+        return jsonify(r), r.get("status", 400)
     return jsonify({"ok": True})
 
 
 @app.route("/api/folders/<int:fid>/delete", methods=["POST"])
 def api_folder_delete(fid):
-    """删除同步目录配置（不动已生成的媒体文件）。"""
     conn = get_db()
-    row = conn.execute("SELECT * FROM folders WHERE id=?", (fid,)).fetchone()
-    if not row:
-        conn.close()
-        return jsonify({"ok": False, "msg": "目录不存在"}), 404
-    conn.execute("DELETE FROM folders WHERE id=?", (fid,))
-    conn.execute("DELETE FROM folder_snapshots WHERE folder_id=?", (fid,))
-    conn.execute("DELETE FROM folder_logs WHERE folder_id=?", (fid,))
-    conn.commit()
+    src = _resolve_legacy_folder(conn, fid)
     conn.close()
-    return jsonify({"ok": True, "msg": "已删除同步目录（媒体文件保留）"})
+    if not src:
+        return jsonify({"ok": False, "msg": "目录不存在"}), 404
+    r = folders.delete_source(DB_PATH, src["id"])
+    return jsonify(r if r.get("ok") else {"ok": False, "msg": r.get("msg") or "删除失败"})
 
 
 @app.route("/api/folders/create", methods=["POST"])
 def api_folder_create():
-    """新增同步目录。"""
+    """旧新增接口：请求里的 alist_path 映射为 Alist 类型来源。"""
     body = request.get_json(silent=True) or {}
     ap = (body.get("alist_path") or "").strip()
     tp = (body.get("target_path") or "").strip()
     if not ap.startswith("/") or not tp.startswith("/"):
         return jsonify({"ok": False, "msg": "Alist 目录和目标目录都要绝对路径"}), 400
-    try:
-        iv = int(body.get("interval_min") or 120)
-    except (TypeError, ValueError):
-        return jsonify({"ok": False, "msg": "间隔必须是整数分钟"}), 400
-    conn = get_db()
-    try:
-        cur = conn.execute(
-            "INSERT INTO folders(alist_path,target_path,library,enabled,interval_min,"
-            "last_sync,last_msg,last_new,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            (ap, tp, (body.get("library") or "").strip(),
-             1 if body.get("enabled", True) else 0, iv, "", "", 0,
-             datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-        conn.commit()
-        fid = cur.lastrowid
-    except sqlite3.IntegrityError:
-        conn.close()
-        return jsonify({"ok": False, "msg": "该 Alist 目录已存在"}), 409
-    conn.close()
-    return jsonify({"ok": True, "id": fid})
+    new_body = {
+        "name": ap,
+        "source_type": "alist",
+        "source_root": ap,
+        "target_mode": "strm",
+        "target_path": tp,
+        "emby_path": (body.get("emby_path") or tp),
+        "library": (body.get("library") or "").strip() or "未指定",
+        "enabled": body.get("enabled", True),
+        "interval_min": body.get("interval_min") or 120,
+        "write_nfo": 1,
+    }
+    r = folders.save_source(DB_PATH, new_body)
+    if not r.get("ok"):
+        return jsonify(r), r.get("status", 400)
+    return jsonify({"ok": True, "id": r["id"]})
 
 
 @app.route("/api/folders/<int:fid>/interval", methods=["POST"])
@@ -2910,7 +3688,12 @@ def api_folder_interval(fid):
     if not 5 <= val <= 1440:
         return jsonify({"ok": False, "msg": "间隔范围 5–1440 分钟"}), 400
     conn = get_db()
-    conn.execute("UPDATE folders SET interval_min=? WHERE id=?", (val, fid))
+    src = _resolve_legacy_folder(conn, fid)
+    if not src:
+        conn.close()
+        return jsonify({"ok": False, "msg": "目录不存在"}), 404
+    conn.execute("UPDATE media_sources SET interval_min=?, updated_at=? WHERE id=?",
+                 (val, now(), src["id"]))
     conn.commit()
     conn.close()
     return jsonify({"ok": True, "interval_min": val})
@@ -2921,19 +3704,24 @@ def api_folder_logs():
     limit = _int_arg("limit", 50, 1, 200)
     conn = get_db()
     rows = [dict(r) for r in conn.execute(
-        "SELECT * FROM folder_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+        "SELECT l.*, m.legacy_folder_id FROM media_source_logs l "
+        "JOIN media_sources m ON m.id=l.source_id "
+        "WHERE l.source_type='alist' ORDER BY l.id DESC LIMIT ?", (limit,)).fetchall()]
+    conn.close()
     for r in rows:
+        r["folder_id"] = r.get("legacy_folder_id") or r.get("source_id")
+        r["alist_path"] = r.get("source_name") or ""
+        r["skip_count"] = r.get("skipped_count") or 0
         try:
-            r["details"] = json.loads(r["details"] or "[]")
+            r["details"] = json.loads(r.get("details") or "[]")
         except Exception:
             r["details"] = []
-    conn.close()
     return jsonify({"logs": rows})
 
 
 @app.route("/pending")
 def pending_page():
-    return render_template("pending.html")
+    return render_template("pending.html", theme=_theme())
 
 
 @app.route("/api/pending")
@@ -3003,7 +3791,9 @@ def _notify(text):
 
 def _sample_strm_urls(show_dir, limit=8):
     """从剧目录里抽几条 strm，取第一条链接做存活检查。"""
-    code, out, _err = exec_script(f'find {q(show_dir)} -name "*.strm" | head -300', timeout=60)
+    code, out, _err = exec_script(
+        f'find {q(show_dir)} -path {q(show_dir + "/.trash")} -prune -o '
+        f'-name "*.strm" -print | head -300', timeout=60)
     paths = [p.strip() for p in out.splitlines() if p.strip()]
     if not paths:
         return []
@@ -3126,6 +3916,8 @@ def bootstrap():
         conn = get_db()
         conn.execute("UPDATE folder_logs SET status='failed', finished_at=?, "
                      "details='[]' WHERE status='running'", (now(),))
+        conn.execute("UPDATE media_source_logs SET status='failed', finished_at=? "
+                     "WHERE status='running'", (now(),))
         conn.commit()
         conn.close()
     except Exception:
@@ -3145,7 +3937,8 @@ def bootstrap():
             p.get("sid"), p.get("show") or {}, p.get("url") or "", p.get("pwd") or "",
             bool(p.get("auto_on")), p.get("old_name") or None))
         tm.register("enrich_after", lambda p, j: _enrich_after(
-            p.get("emby_id"), p.get("name") or "", p.get("tmdb_id")))
+            p.get("emby_id"), p.get("name") or "", p.get("tmdb_id"),
+            p.get("tmdb_season")))
         tm.register("labels", lambda p, j: _labels_bg(p.get("show_id"), p.get("emby_id")))
         tm.register("health_check", lambda p, j: _health_check())
 
@@ -3259,6 +4052,8 @@ def shutdown_gracefully(timeout=10.0):
     try:
         conn = get_db()
         conn.execute("UPDATE folder_logs SET status='failed', finished_at=? "
+                     "WHERE status='running'", (now(),))
+        conn.execute("UPDATE media_source_logs SET status='failed', finished_at=? "
                      "WHERE status='running'", (now(),))
         conn.commit()
         conn.close()

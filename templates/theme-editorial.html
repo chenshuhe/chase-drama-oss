@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>追剧助手 · 编排版</title>
+<title>{% if theme == 'midnight' %}追剧助手 · 深海控制台{% else %}追剧助手 · 编排版{% endif %}</title>
 <style>
 :root{
   --paper:#f7f6f2; --sheet:#ffffff; --ink:#1b1a18; --ink2:#4a4741; --mute:#8c877e;
@@ -93,6 +93,16 @@ table.ledger .c-num{font:400 16px var(--serif);white-space:nowrap}
 table.ledger .c-meta{font-size:12px;color:var(--ink2);white-space:nowrap}
 table.ledger .c-acts{text-align:right;white-space:nowrap}
 table.ledger .c-acts .btn{margin-left:5px}
+table.ledger .c-acts .more{position:relative;display:inline-block;margin-left:5px;vertical-align:middle}
+.more > summary{list-style:none;cursor:pointer;display:inline-grid;place-items:center;
+  width:24px;height:23px;border:1px solid var(--line);color:var(--ink2);font:13px/1 var(--sans);transition:.16s}
+.more > summary::-webkit-details-marker{display:none}
+.more > summary:hover{border-color:var(--ink);color:var(--ink);background:#faf9f6}
+.more .menu{z-index:600;min-width:150px;padding:5px;background:var(--sheet);
+  border:1px solid var(--ink);box-shadow:0 12px 34px rgba(0,0,0,.14)}
+.more .menu button{display:block;width:100%;text-align:left;border:0;background:none;
+  font:12px/1.5 var(--sans);color:var(--ink2);padding:7px 10px;letter-spacing:.03em}
+.more .menu button:hover{background:var(--accent-soft);color:var(--accent)}
 .tag{display:inline-block;font:10px/1.4 var(--sans);letter-spacing:.1em;text-transform:uppercase;
   border:1px solid var(--line);padding:2px 7px;color:var(--mute);margin-right:5px;vertical-align:2px}
 .tag.auto{border-color:var(--accent);color:var(--accent)}
@@ -115,6 +125,9 @@ table.ledger .c-acts .btn{margin-left:5px}
 .field input:focus,.field select:focus,.field textarea:focus{border-bottom-color:var(--accent)}
 .field input[type=checkbox]{width:auto;border:0;margin-right:6px}
 .field .hint{font:11px/1.5 var(--sans);color:var(--mute);margin-top:6px}
+.inline-match{display:flex;align-items:center;gap:8px}
+.inline-match input{width:auto;flex:1 1 auto;min-width:0}
+.inline-match .btn{flex:none;white-space:nowrap}
 .checkline{display:flex;align-items:center;gap:6px;font:13px var(--sans);color:var(--ink2);padding-top:22px}
 
 /* ---------- 设置分组：编号条目 ---------- */
@@ -161,6 +174,41 @@ table.ledger .c-acts .btn{margin-left:5px}
 .dialog .dsub{font:12px/1.6 var(--sans);color:var(--mute);margin:0 0 22px}
 .dialog .foot{display:flex;justify-content:flex-end;gap:9px;margin-top:26px;border-top:1px solid var(--line2);padding-top:18px}
 .dialog .field{margin-bottom:16px}
+/* TMDB 候选 / 季选择 */
+.tmdb-dialog{width:min(760px,100%);padding:28px 30px 24px;max-height:88vh;overflow:auto}
+.tmdb-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px}
+.tmdb-head h3{margin:0 0 4px}
+.tmdb-head p{margin:0;font:12px/1.6 var(--sans);color:var(--mute)}
+.tmdb-close{font:22px/1 var(--sans);color:var(--mute);border:0;background:none;padding:2px 4px;cursor:pointer}
+.tmdb-close:hover{color:var(--ink)}
+.tmdb-search{display:flex;gap:8px;margin-bottom:14px}
+.tmdb-search input{flex:1;min-width:0;padding:9px 10px;border:1px solid var(--line);background:var(--paper);color:var(--ink);font:14px var(--sans)}
+.tmdb-body{min-height:120px;display:flex;flex-direction:column;gap:10px}
+.tmdb-empty{padding:26px 12px;text-align:center;font:13px var(--sans);color:var(--mute)}
+.tmdb-result{display:flex;gap:12px;width:100%;padding:11px;text-align:left;border:1px solid var(--line);background:var(--paper);color:var(--ink);cursor:pointer;transition:border-color .16s,background .16s}
+.tmdb-result:hover{border-color:var(--accent);background:var(--accent-soft)}
+.tmdb-poster{width:56px;height:84px;flex:0 0 auto;object-fit:cover;background:var(--line2)}
+.tmdb-poster-ph{display:flex;align-items:center;justify-content:center;font:20px var(--serif);color:var(--mute)}
+.tmdb-result-main{min-width:0;flex:1;display:flex;flex-direction:column;gap:5px}
+.tmdb-title-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tmdb-title-row strong{font:500 15px/1.4 var(--serif)}
+.tmdb-badge{padding:1px 6px;border:1px solid var(--accent);color:var(--accent);font:10.5px/1.5 var(--sans);letter-spacing:.04em}
+.tmdb-meta{font:12px/1.5 var(--sans);color:var(--mute)}
+.tmdb-overview{font:12px/1.65 var(--sans);color:var(--ink2);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.tmdb-pick-hint{font:11.5px/1.4 var(--sans);color:var(--accent);margin-top:auto}
+.tmdb-detail{display:flex;gap:15px;align-items:flex-start}
+.tmdb-detail .tmdb-poster{width:86px;height:129px}
+.tmdb-detail-main{min-width:0;flex:1}
+.tmdb-detail-main h4{font:400 22px/1.3 var(--serif);margin:0 0 4px}
+.tmdb-seasons{display:flex;flex-direction:column;gap:8px;margin-top:16px}
+.tmdb-season-title{font:11px var(--sans);letter-spacing:.12em;text-transform:uppercase;color:var(--mute);margin-bottom:2px}
+.tmdb-season{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:11px 13px;text-align:left;border:1px solid var(--line);background:var(--paper);color:var(--ink);cursor:pointer;transition:border-color .16s,background .16s}
+.tmdb-season:hover,.tmdb-season.on{border-color:var(--accent);background:var(--accent-soft)}
+.tmdb-season b{font:500 14px/1.4 var(--serif)}
+.tmdb-season small{display:block;margin-top:2px;font:11.5px/1.5 var(--sans);color:var(--mute)}
+.tmdb-season-arrow{color:var(--mute);font:15px var(--sans)}
+.tmdb-back{align-self:flex-start;padding:2px 0;border:0;background:none;color:var(--mute);font:12.5px var(--sans);cursor:pointer}
+.tmdb-back:hover{color:var(--ink)}
 
 .pane{display:none}.pane.on{display:block}
 @media(max-width:900px){
@@ -180,16 +228,89 @@ table.ledger .c-acts .btn{margin-left:5px}
   table.ledger{display:block;overflow-x:auto;white-space:nowrap}
   .logline{grid-template-columns:120px 55px 1fr;gap:10px}
 }
+/* Film Atelier：同一档案式骨架，转为横向展签、暖白纸面与酒红藏品标记。 */
+ .theme-intro{color:var(--mute);font-size:13px;margin:-8px 0 18px}
+ .theme-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+ .theme-card{display:grid;grid-template-columns:92px minmax(0,1fr) auto;align-items:center;gap:14px;padding:14px;background:var(--sheet);border:1px solid var(--line2);transition:border-color .16s,background .16s}
+  .theme-card.selected{border-color:var(--accent);background:var(--accent-soft)}
+  .theme-card-copy{min-width:0;display:flex;flex-direction:column;gap:4px}.theme-card-copy strong{font:600 14px/1.35 var(--sans)}.theme-card-copy span{font-size:12px;color:var(--mute);line-height:1.45}
+  .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+  .show-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px}
+  .show-query{position:relative;flex:1 1 220px;min-width:170px}.show-query::before{content:"⌕";position:absolute;left:12px;top:50%;transform:translateY(-53%);font-size:20px;color:var(--mute);pointer-events:none}
+  .show-query input,.show-filter select{width:100%;height:36px;border:1px solid var(--line2);border-radius:4px;background:var(--sheet);color:var(--ink);font:12px var(--sans)}.show-query input{padding:0 12px 0 34px}.show-filter{flex:0 1 140px;min-width:120px}.show-filter select{padding:0 28px 0 9px}.show-result{margin-left:auto;color:var(--mute);font:11px var(--mono)}
+ .theme-mini{height:56px;position:relative;display:flex;gap:4px;align-items:flex-end;padding:7px;background:#171310;overflow:hidden}
+ .theme-mini i{width:12px;height:100%;background:#29221d}.theme-mini i:first-child{width:17px;background:#362b23}.theme-mini i:nth-child(2){flex:1;background:linear-gradient(#4b3d30 0 22%,#241f1b 22%)}.theme-mini i:nth-child(3){width:19px;background:#332a24}.theme-mini b{position:absolute;width:18px;height:4px;margin:0 0 0 29px;background:#caa66a}
+ .theme-mini-editorial{background:#f4f1e9}.theme-mini-editorial i{background:#fff;border:1px solid #e7dfd2}.theme-mini-editorial i:first-child{background:#e7e1d6}.theme-mini-editorial b{background:#a8322a}
+ .theme-mini-cards{background:linear-gradient(130deg,#dce6fa,#e9e3f8)}.theme-mini-cards i{border-radius:7px;background:#fff;box-shadow:0 2px 5px #7468a222}.theme-mini-cards b{background:#7066d9;border-radius:4px}
+  .theme-mini-midnight{background:#0d1724}.theme-mini-midnight i{background:#132638}.theme-mini-midnight i:first-child{background:#1c3042}.theme-mini-midnight b{background:#42c6c4}
+  .theme-mini-atelier{background:#eee9df}.theme-mini-atelier i{background:#fbf8f1;border:1px solid #e2d7c9}.theme-mini-atelier i:first-child{background:#e8e0d4}.theme-mini-atelier b{background:#743b40}
+ @media(max-width:900px){.theme-grid{grid-template-columns:1fr}}
+  @media(max-width:520px){.theme-card{grid-template-columns:64px minmax(0,1fr);gap:10px}.theme-mini{height:48px}.theme-card .btn{grid-column:2;justify-self:start}.show-filter{flex:1 1 130px}.show-result{width:100%;margin-left:0}}
+body[data-theme="atelier"]{--paper:#eee9df;--sheet:#f8f5ee;--ink:#292522;--ink2:#62564e;--mute:#91857a;--line:#d6cabc;--line2:#e7ded2;--accent:#743b40;--accent-soft:#efe2df}
+body[data-theme="atelier"] .rail{background:#e8e0d4;border-right-color:#d2c5b6}
+body[data-theme="atelier"] .rail-brand h1,body[data-theme="atelier"] .masthead h2,body[data-theme="atelier"] .sec-head h3{letter-spacing:-.025em}
+body[data-theme="atelier"] .masthead{border-bottom:1px solid #743b40}
+body[data-theme="atelier"] .navitem{font-family:var(--sans);font-size:14px;letter-spacing:0}
+body[data-theme="atelier"] .navitem.on{border-left-width:3px;background:#e9ddd5}
+body[data-theme="atelier"] .show{background:#fbf8f1;border:1px solid #e2d7c9;box-shadow:0 2px 8px rgba(54,39,31,.05)}
+body[data-theme="atelier"] .poster{filter:saturate(.72)}
+body[data-theme="atelier"] .btn.primary{background:#743b40;border-color:#743b40}
+/* Midnight Ops: dense, sidebar-led operations console */
+body[data-theme="midnight"]{
+  --paper:#0b1420;--sheet:#101d2b;--ink:#e7f0f7;--ink2:#b5c7d5;--mute:#7d94a7;
+  --line:#20364a;--line2:#172a3b;--accent:#3ac7c6;--accent-soft:#12313a;
+  --ok:#4bd8a4;--bad:#ff7373;--off:#72889a;
+  font:13.5px/1.6 var(--sans);
+}
+body[data-theme="midnight"] .rail{width:214px;flex-basis:214px;background:#0d1927;border-right-color:#1d3245;padding-top:30px}
+body[data-theme="midnight"] .rail-brand{padding:0 24px 20px;border-bottom-color:#1d3245;margin-bottom:18px}
+body[data-theme="midnight"] .rail-brand .kicker{display:none}
+body[data-theme="midnight"] .rail-brand h1{font:600 23px/1.2 var(--sans);letter-spacing:.01em;margin:0 0 4px}
+body[data-theme="midnight"] .rail-nav{padding:0 12px}
+body[data-theme="midnight"] .rail-nav .cap{font-size:9px;letter-spacing:.18em;padding:0 10px 10px}
+body[data-theme="midnight"] .navitem{font:500 13px/1.3 var(--sans);letter-spacing:0;padding:10px;gap:9px;border-left-color:transparent}
+body[data-theme="midnight"] .navitem:hover{background:#122435;color:var(--ink)}
+body[data-theme="midnight"] .navitem.on{background:var(--accent-soft);border-left-color:var(--accent);color:#dffcfb}
+body[data-theme="midnight"] .navitem.on .n{color:var(--accent)}
+body[data-theme="midnight"] .rail-foot{padding:18px 24px 0;border-top-color:#1d3245}
+body[data-theme="midnight"] .rail-foot select{background:#0b1623;border-color:var(--line);color:var(--ink)}
+body[data-theme="midnight"] .sheet{padding:30px 40px 80px;max-width:1240px}
+body[data-theme="midnight"] .masthead{border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:26px}
+body[data-theme="midnight"] .masthead .topline{letter-spacing:.16em;color:var(--mute)}
+body[data-theme="midnight"] .masthead h2{font:600 28px/1.2 var(--sans);letter-spacing:.01em;margin-bottom:6px}
+body[data-theme="midnight"] .masthead .lede{font:13px/1.6 var(--sans);font-style:normal;color:var(--ink2)}
+body[data-theme="midnight"] .masthead .facts{gap:20px;letter-spacing:0;font-size:11px}
+body[data-theme="midnight"] .masthead .facts b{font:600 16px/1 var(--sans);color:#dffcfb}
+body[data-theme="midnight"] .section{margin-bottom:30px}
+body[data-theme="midnight"] .sec-head{border-bottom-color:var(--line);padding-bottom:7px;margin-bottom:14px}
+body[data-theme="midnight"] .sec-head h3{font:600 18px/1.2 var(--sans);letter-spacing:.01em}
+body[data-theme="midnight"] .sec-head .idx{letter-spacing:.12em;color:var(--mute)}
+body[data-theme="midnight"] table.ledger td{border-bottom-color:var(--line2);font-size:12px;padding:11px 10px 11px 0}
+body[data-theme="midnight"] table.ledger th{font-size:10px;letter-spacing:.1em;color:var(--mute)}
+body[data-theme="midnight"] table.ledger tr:hover td{background:#122334}
+body[data-theme="midnight"] table.ledger .c-name{font:500 14px/1.35 var(--sans)}
+body[data-theme="midnight"] table.ledger .c-num{font:500 13px/1 var(--sans)}
+body[data-theme="midnight"] .logline{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;gap:14px;padding:6px 0;border-bottom-color:var(--line2)}
+body[data-theme="midnight"] .logline time,body[data-theme="midnight"] .logline .lvl{font-family:inherit;font-size:10.5px}
+body[data-theme="midnight"] .logline .lvl.WARN{color:#e2b55f}
+body[data-theme="midnight"] .logline .lvl.ERROR{color:var(--bad)}
+body[data-theme="midnight"] .logline p{color:#c6d6e3}
+body[data-theme="midnight"] .card,body[data-theme="midnight"] .show{background:var(--sheet);border-color:var(--line);box-shadow:none}
+body[data-theme="midnight"] .btn{border-color:var(--line);color:var(--ink2)}
+body[data-theme="midnight"] .btn:hover{border-color:var(--accent);color:#dffcfb}
+body[data-theme="midnight"] .btn.primary{background:#15545c;border-color:#2c999f;color:#ecffff}
+body[data-theme="midnight"] input,body[data-theme="midnight"] select,body[data-theme="midnight"] textarea{background:#0c1825;border-color:var(--line);color:var(--ink)}
 </style>
+<link rel="stylesheet" href="/static/tmdb-picker.css">
 </head>
-<body>
+<body data-theme="{{ theme }}">
 <div class="layout">
   <!-- ============ 左侧竖排导航 ============ -->
   <aside class="rail">
     <div class="rail-brand">
       <div class="kicker">Chase Drama / Vol. 01</div>
       <h1>追剧助手</h1>
-      <div class="sub">EDITORIAL EDITION · 编排版</div>
+      <div class="sub">{% if theme == 'midnight' %}MIDNIGHT OPS · 运维控制台{% else %}EDITORIAL EDITION · 编排版{% endif %}</div>
     </div>
     <nav class="rail-nav" aria-label="主导航">
       <div class="cap">目录 / Contents</div>
@@ -197,12 +318,13 @@ table.ledger .c-acts .btn{margin-left:5px}
       <button class="navitem" data-pane="folders"><span class="n">02</span>影视同步</button>
       <button class="navitem" data-pane="search"><span class="n">03</span>网盘检索</button>
       <button class="navitem" data-pane="logs"><span class="n">04</span>运行日志</button>
-      <button class="navitem" data-pane="settings"><span class="n">05</span>设置与体检</button>
+      <button class="navitem" data-pane="tasks"><span class="n">05</span>任务中心</button>
+      <button class="navitem" data-pane="settings"><span class="n">06</span>设置与体检</button>
     </nav>
     <div class="rail-foot">
       <div>
         <label for="themeSel">界面版本 / Theme</label>
-        <select id="themeSel">
+        <select id="themeSel" aria-label="切换界面主题">
           {% for key, label in theme_labels.items() %}
           <option value="{{ key }}" {% if key == theme %}selected{% endif %}>{{ label }}</option>
           {% endfor %}
@@ -215,7 +337,7 @@ table.ledger .c-acts .btn{margin-left:5px}
   <main class="stage">
     <div class="sheet">
       <header class="masthead">
-        <div class="topline"><span>追剧助手 · 编排版</span><span id="mastDate">—</span></div>
+        <div class="topline"><span>{% if theme == 'midnight' %}追剧助手 · 运行控制台{% else %}追剧助手 · 编排版{% endif %}</span><span id="mastDate">—</span></div>
         <h2>放映日程与资源台账</h2>
         <p class="lede">一份持续更新的追剧记录：订阅、同步、检索与体检，皆以表格编排，逐条可查。</p>
         <div class="facts" id="facts"></div>
@@ -228,34 +350,44 @@ table.ledger .c-acts .btn{margin-left:5px}
             <div class="tools"><button class="btn tiny" onclick="Chase.syncAll()">全部同步</button>
               <button class="btn tiny" onclick="Chase.refresh('shows')">刷新</button></div>
           </div>
+          <div class="show-tools" role="search" aria-label="筛选订阅">
+            <label class="show-query"><span class="sr-only">搜索订阅</span><input id="showQuery" type="search" placeholder="搜索剧名、路径或备注" autocomplete="off"></label>
+            <label class="show-filter"><span class="sr-only">订阅状态</span><select id="showFilter"><option value="all">全部状态</option><option value="enabled">启用中</option><option value="paused">已暂停</option><option value="error">同步失败</option><option value="auto">自动订阅</option></select></label>
+            <label class="show-filter"><span class="sr-only">排序方式</span><select id="showSort"><option value="default">默认顺序</option><option value="name">名称 A–Z</option><option value="recent">最近同步</option><option value="episodes">集数最多</option></select></label>
+            <span class="show-result" id="showResult" aria-live="polite"></span>
+          </div>
           <table class="ledger">
             <thead><tr><th>№</th><th>名称 / 路径</th><th>平台</th><th>集</th><th>间隔</th><th>上次</th><th>状态</th><th>倒计时</th><th></th></tr></thead>
             <tbody id="showRows"></tbody>
           </table>
+          <p class="empty-row" id="showNoMatch" style="display:none;padding:22px;text-align:center">没有符合条件的订阅，请调整关键词或筛选条件。</p>
         </div>
         <div class="section">
           <div class="sec-head"><h3>新增订阅</h3><span class="idx">New Entry</span></div>
           <div class="form-grid">
-            <div class="field"><label for="addName">剧名</label><input id="addName" placeholder="例如：漫长的季节"></div>
+            <div class="field"><label for="addName">TMDB 名称（必填） <small>用于匹配 TMDB</small></label><div class="inline-match"><input id="addName" placeholder="例如：喜人奇妙夜" required aria-required="true" oninput="clearTmdbMatch('add')"><button class="btn tiny" type="button" onclick="matchTmdb('add')">自动匹配</button></div><small id="addTmdbStatus" aria-live="polite"></small></div>
+            <div class="field"><label for="addSearchKw">网盘搜索名称（可选） <small>留空使用 TMDB 名称</small></label><input id="addSearchKw" placeholder="例如：喜人奇妙夜"></div>
             <div class="field"><label for="addUrl">分享链接</label><input id="addUrl" placeholder="夸克 / 阿里 / 115 链接"></div>
             <div class="field"><label for="addPwd">提取码</label><input id="addPwd" placeholder="可留空"></div>
-            <div class="field"><label for="addKind">类型</label><select id="addKind"><option value="tv">剧集</option><option value="movie">电影</option></select></div>
+            <div class="field"><label for="addKind">类型</label><select id="addKind" onchange="clearTmdbMatch('add')"><option value="tv">剧集</option><option value="movie">电影</option></select></div>
             <div class="field"><label for="addInterval">同步间隔 / 分钟</label><input id="addInterval" type="number" value="10" min="1" max="1440"></div>
-            <div class="checkline"><input type="checkbox" id="addAuto"><label for="addAuto" style="margin:0;text-transform:none;letter-spacing:0;font:13px var(--sans)">自动订阅（按名称搜索网盘资源）</label></div>
+            <div class="checkline"><input type="checkbox" id="addAuto"><label for="addAuto" style="margin:0;text-transform:none;letter-spacing:0;font:13px var(--sans)">自动订阅（按网盘搜索名称搜索，留空用 TMDB 名称）</label></div>
+            <div class="checkline"><input type="checkbox" id="addSaveCloud"><label for="addSaveCloud" style="margin:0;text-transform:none;letter-spacing:0;font:13px var(--sans)">转存到自己网盘（仅夸克；移除配置时保留文件）</label></div>
           </div>
           <button class="btn primary" onclick="addShow()">登记订阅 →</button>
         </div>
       </section>
 
-      <!-- 02 影视同步 -->
+      <!-- 02 媒体来源管理 -->
       <section class="pane" id="pane-folders">
         <div class="section">
-          <div class="sec-head"><h3>同步目录</h3><span class="idx">02 / Folder Sync</span>
-            <div class="tools"><button class="btn tiny" onclick="Chase.syncFolders()">全部同步</button>
-              <button class="btn tiny primary" onclick="openFolder()">＋ 新增目录</button></div>
+          <div class="sec-head"><h3>媒体来源</h3><span class="idx">02 / Media Sources</span>
+            <div class="tools"><button class="btn tiny" onclick="Chase.syncSources()">全部同步</button>
+              <button class="btn tiny primary" onclick="openFolder()">＋ 新增来源</button></div>
           </div>
+          <div id="folderConflicts" style="display:none;font:12px/1.6 var(--sans);color:var(--mute);margin:0 0 16px"></div>
           <table class="ledger">
-            <thead><tr><th>№</th><th>Alist 目录</th><th>媒体库</th><th>间隔</th><th>上次 / 下次</th><th>本次新增</th><th>状态</th><th></th></tr></thead>
+            <thead><tr><th>№</th><th>名称 / 来源路径</th><th>类型</th><th>目标 / Emby</th><th>媒体库</th><th>间隔</th><th>上次 · 状态</th><th>本次</th><th></th></tr></thead>
             <tbody id="folderRows"></tbody>
           </table>
         </div>
@@ -289,8 +421,35 @@ table.ledger .c-acts .btn{margin-left:5px}
         </div>
       </section>
 
-      <!-- 05 设置与体检 -->
+      <section class="pane" id="pane-tasks">
+        <div class="section">
+          <div class="sec-head"><h3>任务中心</h3><span class="idx">05 / Queue</span>
+            <div class="tools"><span id="taskSummary" class="show-result" aria-live="polite">读取中…</span>
+              <button class="btn tiny" onclick="Chase.refresh('jobs')">刷新</button></div>
+          </div>
+          <p class="health-note">查看后台同步队列、执行进度与失败原因。取消只对任务处理器的安全检查点生效。</p>
+          <table class="ledger">
+            <thead><tr><th>№</th><th>任务</th><th>状态 / 进度</th><th>创建时间</th><th>操作</th></tr></thead>
+            <tbody id="taskRows"><tr class="empty-row"><td colspan="5">读取中…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 06 设置与体检 -->
       <section class="pane" id="pane-settings">
+        <div class="section theme-gallery">
+          <div class="sec-head"><h3>界面主题</h3><span class="idx">选择工作空间</span></div>
+          <p class="theme-intro">五种工作方式共用同一份数据与操作。先看预览，再应用到整个管理界面。</p>
+          <div class="theme-grid">
+            {% for key, label in theme_labels.items() %}
+            <article class="theme-card {% if key == theme %}selected{% endif %}" data-theme-card="{{ key }}">
+              <div class="theme-mini theme-mini-{{ key }}"><i></i><i></i><i></i><b></b></div>
+              <div class="theme-card-copy"><strong>{{ label }}</strong><span>{% if key == 'classic' %}暖炭影院，横向剧集清单{% elif key == 'editorial' %}纸感档案，衬线刊头与台账{% elif key == 'cards' %}轻盈卡片，适合触屏浏览{% elif key == 'midnight' %}深海控制台，快速扫描任务状态{% else %}电影典藏，温润纸面与酒红标记{% endif %}</span></div>
+              <button class="btn tiny {% if key == theme %}primary{% endif %}" data-apply-theme="{{ key }}">{% if key == theme %}当前主题{% else %}应用主题{% endif %}</button>
+            </article>
+            {% endfor %}
+          </div>
+        </div>
         <div class="section">
           <div class="sec-head"><h3>系统体检</h3><span class="idx">Health</span>
             <div class="tools"><button class="btn tiny" onclick="Chase.runHealth()">立即体检</button>
@@ -313,25 +472,52 @@ table.ledger .c-acts .btn{margin-left:5px}
 <!-- 编辑订阅 -->
 <div class="mask" id="editMask"><div class="dialog">
   <h3>编辑订阅</h3><p class="dsub">修改名称、链接或同步间隔；留空的密钥不会被覆盖。</p>
-  <div class="field"><label>名称</label><input id="edName"></div>
+ <div class="field"><label for="edName">TMDB 名称（必填） <small>用于匹配 TMDB</small></label><div class="inline-match"><input id="edName" placeholder="例如：喜人奇妙夜" required aria-required="true" oninput="clearTmdbMatch('edit')"><button class="btn tiny" type="button" onclick="matchTmdb('edit')">自动匹配</button></div><small id="edTmdbStatus" aria-live="polite"></small></div>
+ <div class="field"><label for="edSearchKw">网盘搜索名称（可选） <small>留空使用 TMDB 名称</small></label><input id="edSearchKw" placeholder="例如：喜人奇妙夜"></div>
   <div class="field"><label>分享链接</label><input id="edUrl" placeholder="留空表示不修改"></div>
   <div class="field"><label>提取码</label><input id="edPwd" placeholder="留空表示不修改"></div>
   <div class="field"><label>同步间隔 / 分钟</label><input id="edInterval" type="number" min="1" max="1440"></div>
   <div class="foot"><button class="btn" onclick="closeMask('editMask')">取消</button><button class="btn primary" onclick="saveEdit()">保存</button></div>
 </div></div>
 
+<!-- TMDB 候选 / 季选择 -->
+<div class="mask" id="tmdbMask"><div class="dialog tmdb-dialog">
+  <div class="tmdb-head">
+    <div><h3 id="tmdbPickTitle">匹配 TMDB</h3><p id="tmdbPickSub">先选择剧集，再选择要追的季</p></div>
+    <button class="tmdb-close" type="button" aria-label="关闭" onclick="tmdbPickerClose()">×</button>
+  </div>
+  <div class="tmdb-search">
+    <input id="tmdbPickKw" placeholder="输入剧名，例如：喜人奇妙夜" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();tmdbPickerSearch()}">
+    <button class="btn primary" type="button" onclick="tmdbPickerSearch()">搜索</button>
+  </div>
+  <div id="tmdbPickBody" class="tmdb-body" aria-live="polite"></div>
+  <div id="tmdbPickFoot"></div>
+</div></div>
+
 <!-- 编辑目录 -->
 <div class="mask" id="folderMask"><div class="dialog">
-  <h3 id="fmTitle">同步目录</h3><p class="dsub">Alist 目录与目标目录均需以 / 开头。</p>
-  <div class="field"><label>Alist 目录</label><input id="fmAlist" placeholder="/网盘/剧集"></div>
-  <div class="field"><label>目标目录</label><input id="fmTarget" placeholder="/media/剧集"></div>
-  <div class="field"><label>媒体库</label><input id="fmLib" placeholder="可留空"></div>
+  <h3 id="fmTitle">新增媒体来源</h3><p class="dsub">Alist 生成 STRM；本地目录直接使用真实视频，只写 NFO 并通知 Emby，不复制/移动/删除原视频。</p>
+  <div class="field"><label>来源名称</label><input id="fmName" placeholder="如：本地电影 / Alist 电影"></div>
+  <div class="field"><label>来源类型</label><select id="fmType" onchange="onFolderTypeChange()">
+    <option value="alist">Alist（STRM + NFO）</option><option value="local">本地目录 Local Directory（direct）</option></select></div>
+  <div class="field"><label id="fmRootLbl">Alist 目录</label><input id="fmRoot" placeholder="/每日更新/电影"></div>
+  <div class="field"><label>目标路径（应用侧）</label><input id="fmTarget" placeholder="Alist 写入目录；本地可留空"></div>
+  <div class="field"><label>Emby 路径（Emby 容器内看到的路径）</label><input id="fmEmby" placeholder="/media/movies（本地来源必填）"></div>
+  <div class="field"><label>媒体类型 / 媒体库</label><input id="fmLib" placeholder="电影 / 电视剧 / 综艺 / 动漫"></div>
+  <div id="fmLocalOpts">
+    <div class="checkline" style="padding-top:4px"><input type="checkbox" id="fmWriteNfo" checked><label for="fmWriteNfo" style="margin:0;text-transform:none;letter-spacing:0;font:13px var(--sans)">生成 sidecar NFO</label></div>
+    <div class="checkline" style="padding-top:4px"><input type="checkbox" id="fmFollow"><label for="fmFollow" style="margin:0;text-transform:none;letter-spacing:0;font:13px var(--sans)">跟随符号链接（默认关闭）</label></div>
+    <div class="field"><label>视频扩展名（留空继承全局）</label><input id="fmExt" placeholder=".mkv,.mp4"></div>
+    <div class="field"><label>排除规则（逗号分隔）</label><input id="fmExclude" placeholder="*.tmp,@eaDir"></div>
+  </div>
   <div class="field"><label>同步间隔 / 分钟</label><input id="fmInterval" type="number" value="120" min="5" max="1440"></div>
-  <div class="checkline" style="padding-top:4px"><input type="checkbox" id="fmEnabled" checked><label for="fmEnabled" style="margin:0;text-transform:none;letter-spacing:0;font:13px var(--sans)">启用</label></div>
-  <div class="foot"><button class="btn" onclick="closeMask('folderMask')">取消</button><button class="btn primary" onclick="saveFolder()">保存</button></div>
+  <div class="checkline" style="padding-top:4px"><input type="checkbox" id="fmEnabled" checked><label for="fmEnabled" style="margin:0;text-transform:none;letter-spacing:0;font:13px var(--sans)">启用自动同步</label></div>
+  <p id="fmTestMsg" style="font:12px/1.6 var(--sans);color:var(--mute);white-space:pre-wrap;margin:8px 0 0"></p>
+  <div class="foot"><button class="btn" onclick="closeMask('folderMask')">取消</button><button class="btn" onclick="testFolderForm()">测试来源</button><button class="btn primary" onclick="saveFolder()">保存</button></div>
 </div></div>
 
 <script src="/static/app-core.js"></script>
+<script src="/static/tmdb-picker.js"></script>
 <script>
 const E = Chase.esc, $ = Chase.$;
 let editingId = null, fmId = null;
@@ -343,10 +529,48 @@ document.querySelectorAll('.navitem').forEach(btn => btn.onclick = () => {
   const p = btn.dataset.pane;
   if (p === 'folders') Chase.refresh('folders');
   if (p === 'logs') Chase.refresh('logs');
+  if (p === 'tasks') Chase.refresh('jobs');
   if (p === 'settings') Chase.refresh(['settings', 'health']);
   window.scrollTo({top:0, behavior:'smooth'});
 });
-$('themeSel').onchange = e => Chase.switchTheme(e.target.value);
+$('themeSel').onchange = e => {
+  const target = document.querySelector('[data-apply-theme="' + CSS.escape(e.target.value) + '"]');
+  if (target) target.click();
+};
+$('pane-settings').addEventListener('click', e => {
+  const button = e.target.closest('[data-apply-theme]');
+  if (!button || button.disabled || button.dataset.applyTheme === document.body.dataset.theme) return;
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = '正在应用…';
+  Chase.switchTheme(button.dataset.applyTheme).catch(error => {
+    button.disabled = false;
+    button.textContent = label;
+    Chase.toast(error.message || '主题切换失败', true);
+  });
+});
+function syncThemePreview(){
+  document.querySelectorAll('[data-theme-card]').forEach(card => {
+    const active = card.dataset.themeCard === document.body.dataset.theme;
+    card.classList.toggle('selected', active);
+    const button = card.querySelector('[data-apply-theme]'); if (!button) return;
+    button.classList.toggle('primary', active);
+    button.classList.remove('preview');
+    if (!button.disabled) button.textContent = active ? '当前主题' : '应用主题';
+  });
+}
+$('pane-settings').addEventListener('click', e => {
+  const card = e.target.closest('[data-theme-card]');
+  if (!card || e.target.closest('button')) return;
+  const button = card.querySelector('[data-apply-theme]');
+  if (!button) return;
+  document.querySelectorAll('[data-theme-card]').forEach(item => {
+    item.classList.toggle('selected', item === card);
+    const action = item.querySelector('[data-apply-theme]');
+    if (action) { action.classList.toggle('primary', item === card); action.classList.add('preview'); action.textContent = item === card ? '预览中' : '应用主题'; }
+  });
+});
+Chase.on('tick', syncThemePreview);
 
 Chase.on('auth', a => { $('logoutBtn').style.display = a.enabled ? 'block' : 'none'; });
 Chase.on('status', s => {
@@ -360,14 +584,44 @@ Chase.on('status', s => {
 
 /* ---------- 01 追剧表格 ---------- */
 Chase.on('shows', list => {
+  window.__shows = list || [];
+  bindShowControls();
+  renderShows();
+});
+let showControlsBound = false;
+function bindShowControls(){
+  if (showControlsBound) return;
+  showControlsBound = true;
+  ['showQuery', 'showFilter', 'showSort'].forEach(id => $(id).addEventListener(id === 'showQuery' ? 'input' : 'change', renderShows));
+  $('showQuery').addEventListener('keydown', e => { if (e.key === 'Escape') { e.currentTarget.value = ''; renderShows(); } });
+}
+function renderShows(){
+  const all = window.__shows || [];
+  const query = ($('showQuery').value || '').trim().toLocaleLowerCase();
+  const filter = $('showFilter').value, sort = $('showSort').value;
+  let list = all.filter(s => {
+    const failed = String(s.last_msg || '').startsWith('失败');
+    if (filter === 'enabled' && !s.enabled) return false;
+    if (filter === 'paused' && s.enabled) return false;
+    if (filter === 'error' && !failed) return false;
+    if (filter === 'auto' && !s.auto) return false;
+     return !query || [s.name, s.search_kw, s.tmdb_name, s.mount_path, s.last_msg, s.platform].some(v => String(v || '').toLocaleLowerCase().includes(query));
+  });
+  if (sort === 'name') list.sort((a,b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN'));
+  else if (sort === 'recent') list.sort((a,b) => String(b.last_sync || '').localeCompare(String(a.last_sync || '')));
+  else if (sort === 'episodes') list.sort((a,b) => (Number(b.ep_count) || 0) - (Number(a.ep_count) || 0));
+  $('showResult').textContent = list.length === all.length ? '' : '显示 ' + list.length + ' / ' + all.length;
+  $('showNoMatch').style.display = all.length && !list.length ? '' : 'none';
+  $('showRows').style.display = list.length ? '' : 'none';
   $('showRows').innerHTML = list.length ? list.map((s, i) => {
     const c = Chase.countdown(s), st = Chase.stateOf(s);
     const link = s.share_url ? '<a href="' + E(s.share_url) + '" target="_blank" rel="noreferrer">分享 ↗</a>' : '';
-    return '<tr>'
+    return '<tr data-id="' + E(s.id) + '">'
       + '<td class="c-n">' + String(i + 1).padStart(2, '0') + '</td>'
       + '<td class="c-name">' + E(s.name)
         + (s.auto ? ' <span class="tag auto">自动</span>' : '')
-        + '<span class="small">' + E(s.mount_path || '') + (s.last_msg ? ' · ' + E(s.last_msg) : '') + '</span></td>'
+        + (s.save_cloud ? ' <span class="tag auto">转存</span>' : '')
+         + '<span class="small">' + E(s.mount_path || '') + (s.search_kw && s.search_kw !== s.name ? ' · 网盘：' + E(s.search_kw) : '') + (s.tmdb_name ? ' · TMDB：' + E(s.tmdb_name) : ' · TMDB：待匹配') + (s.last_msg ? ' · ' + E(s.last_msg) : '') + '</span></td>'
       + '<td><span class="tag">' + E(Chase.PLAT[s.platform] || s.platform || '其它') + '</span>' + link + '</td>'
       + '<td class="c-num">' + (s.ep_count || 0) + '</td>'
       + '<td class="c-meta">每 ' + (s.interval_min || 10) + ' 分</td>'
@@ -379,88 +633,173 @@ Chase.on('shows', list => {
         + '<button class="btn tiny" onclick="openEdit(' + s.id + ')">编辑</button>'
         + '<button class="btn tiny" onclick="Chase.toggleShow(' + s.id + ')">' + (s.enabled ? '暂停' : '恢复') + '</button>'
         + '<button class="btn tiny danger" data-del="' + s.id + '" data-name="' + E(s.name) + '">删</button>'
+        + '<details class="more"><summary aria-label="更多操作">⋯</summary>'
+          + '<div class="menu">'
+            + '<button onclick="Chase.editInterval(' + s.id + ',' + (s.interval_min || 10) + ')">改同步间隔</button>'
+            + '<button onclick="Chase.tidyShow(' + s.id + ')">整理集名</button>'
+            + (s.auto ? '<button onclick="Chase.renew(' + s.id + ')">重新换源</button>' : '')
+          + '</div>'
+        + '</details>'
       + '</td></tr>';
-  }).join('') : '<tr class="empty-row"><td colspan="9">尚无订阅。请在下方「新增订阅」登记第一条记录。</td></tr>';
-});
+  }).join('') : '';
+}
 Chase.on('tick', () => {
-  document.querySelectorAll('#showRows tr').forEach((tr, i) => {
-    const s = Chase.data.shows[i]; if (!s) return;
+  document.querySelectorAll('#showRows tr[data-id]').forEach(tr => {
+    const s = Chase.data.shows.find(x => String(x.id) === tr.dataset.id); if (!s) return;
     const c = Chase.countdown(s), el = tr.querySelector('.cd');
     if (el) { el.dataset.state = c.state; el.innerHTML = E(c.text) + (c.sub ? '<small>' + E(c.sub) + '</small>' : ''); }
   });
 });
 
 function addShow(){
-  const name = $('addName').value.trim(), url = $('addUrl').value.trim(), pwd = $('addPwd').value.trim();
+  const tmdb_name = $('addName').value.trim(), search_kw = $('addSearchKw').value.trim();
+  const name = tmdb_name, url = $('addUrl').value.trim(), pwd = $('addPwd').value.trim();
   const auto = $('addAuto').checked;
-  if (!name) return Chase.toast('先填剧名', true);
+  const save_cloud = $('addSaveCloud').checked;
+  const tmdb = ChaseTmdbPicker.payload($('addTmdbStatus'));
+  if (!name) return Chase.toast('TMDB 名称不能为空', true);
   if (!auto && !url) return Chase.toast('自动订阅之外的订阅需要分享链接', true);
-  Chase.addShow({name, url, pwd, auto, kind: $('addKind').value,
+  Chase.addShow({name, search_kw, tmdb_name, tmdb_id: tmdb.tmdb_id, tmdb_season: tmdb.tmdb_season, tmdb_seasons: tmdb.tmdb_seasons, tmdb_episodes: tmdb.tmdb_episodes, url, pwd, auto, save_cloud, kind: $('addKind').value,
     interval_min: parseInt($('addInterval').value, 10) || 10})
-    .then(() => { $('addName').value = ''; $('addUrl').value = ''; $('addPwd').value = ''; })
+    .then(() => { $('addName').value = ''; $('addSearchKw').value = ''; clearTmdbMatch('add'); $('addUrl').value = ''; $('addPwd').value = ''; })
     .catch(e => Chase.toast(e.message, true));
 }
+const tmdbPicker = ChaseTmdbPicker.create({
+  api: Chase.api,
+  toast: Chase.toast,
+  openModal: () => openMask('tmdbMask'),
+  closeModal: () => closeMask('tmdbMask'),
+  getKind: prefix => prefix === 'add' ? $('addKind').value
+    : (((Chase.data.shows || []).find(x => x.id === editingId) || {}).kind || 'tv')
+});
+function matchTmdb(prefix){
+  const input = $(prefix === 'edit' ? 'edName' : 'addName');
+  const q = input ? input.value.trim() : '';
+  if (!q) return Chase.toast('先填一个标题再匹配', true);
+  const kind = prefix === 'add' ? $('addKind').value
+    : (((Chase.data.shows || []).find(x => x.id === editingId) || {}).kind || 'tv');
+  tmdbPicker.openMatch(prefix, q, kind);
+}
+function tmdbPickerSearch(){ tmdbPicker.search(); }
+function tmdbPickerBack(){ tmdbPicker.back(); }
+function tmdbPickerOpen(id){ tmdbPicker.openSeries(id); }
+function tmdbPickerClose(){ tmdbPicker.close(); }
+function clearTmdbMatch(prefix){ tmdbPicker.clear(prefix); }
+
 $('showRows').addEventListener('click', e => {
   const b = e.target.closest('[data-del]'); if (!b) return;
-  if (!confirm('删除订阅「' + b.dataset.name + '」？')) return;
+  if (!confirm('移除订阅「' + b.dataset.name + '」？只删除追剧助手中的配置，外部媒体资源会保留。')) return;
   Chase.delShow(Number(b.dataset.del)).catch(err => Chase.toast(err.message, true));
 });
 function openEdit(id){
   const s = Chase.data.shows.find(x => x.id === id); if (!s) return;
   editingId = id;
-  $('edName').value = s.name || ''; $('edUrl').value = ''; $('edPwd').value = '';
+  $('edName').value = s.name || ''; $('edSearchKw').value = s.search_kw || ''; $('edUrl').value = ''; $('edPwd').value = '';
+  ChaseTmdbPicker.applyStatusFromShow($('edTmdbStatus'), s);
   $('edInterval').value = s.interval_min || 10;
   openMask('editMask');
 }
 async function saveEdit(){
   try {
-    await Chase.editShow(editingId, {name: $('edName').value.trim(), url: $('edUrl').value.trim(),
+    const tmdb_name = $('edName').value.trim(), search_kw = $('edSearchKw').value.trim();
+    const name = tmdb_name;
+    const tmdb = ChaseTmdbPicker.payload($('edTmdbStatus'));
+    await Chase.editShow(editingId, {name, search_kw, tmdb_name, tmdb_id: tmdb.tmdb_id, tmdb_season: tmdb.tmdb_season, tmdb_seasons: tmdb.tmdb_seasons, tmdb_episodes: tmdb.tmdb_episodes, url: $('edUrl').value.trim(),
       pwd: $('edPwd').value.trim(), interval_min: Number($('edInterval').value || 10)});
     closeMask('editMask');
   } catch(e){ Chase.toast(e.message, true); }
 }
 
-/* ---------- 02 目录表格 ---------- */
+/* ---------- 02 媒体来源 ---------- */
 Chase.on('folders', rows => {
+  const cf = $('folderConflicts');
+  if (cf) {
+    const cs = (Chase.data && Chase.data.source_conflicts) || [];
+    cf.style.display = cs.length ? '' : 'none';
+    cf.innerHTML = cs.length ? '<b>来源冲突提示</b>' + cs.map(c => '<div>' + E(c.a.name) + '（' + E(c.a.source_type) + '）↔ ' + E(c.b.name) + '：' + E(c.msg || '路径重叠') + '</div>').join('') : '';
+  }
   $('folderRows').innerHTML = rows.length ? rows.map((f, i) =>
     '<tr><td class="c-n">' + String(i + 1).padStart(2, '0') + '</td>'
-    + '<td class="c-name">' + E(f.alist_path || '')
-      + '<span class="small">' + E(f.target_path || '') + (f.last_msg ? ' · ' + E(f.last_msg) : '') + '</span></td>'
+    + '<td class="c-name">' + E(f.name || '') + '<span class="small">' + E(f.source_root || '')
+      + (f.last_msg ? ' · ' + E(f.last_msg) : '') + '</span></td>'
+    + '<td><span class="tag">' + (f.source_type === 'local' ? '本地目录' : 'Alist') + '</span></td>'
+    + '<td class="c-meta">' + E((f.source_type === 'local' ? 'Emby ' : '写入 ') + (f.source_type === 'local' ? (f.emby_path || '未配置') : (f.target_path || ''))) + '</td>'
     + '<td><span class="tag">' + E(f.library || '未指定') + '</span></td>'
     + '<td class="c-meta">每 ' + (f.interval_min || 0) + ' 分</td>'
-    + '<td class="c-meta">' + E(f.last_sync || '—') + ' / ' + E(f.next_sync || '—') + '</td>'
-    + '<td class="c-num">+' + (f.last_new || 0) + '</td>'
-    + '<td><span class="st ' + (f.enabled ? 'ok' : 'off') + '">' + (f.enabled ? '启用' : '停用') + '</span></td>'
+    + '<td class="c-meta">' + E(f.last_sync || '—') + '<span class="small">' + E(f.last_status || '未同步')
+      + (f.last_complete === false ? ' · 不完整(未更新快照)' : '') + ' · 共 ' + (f.last_total || 0) + ' / 错 ' + (f.last_errors || 0) + '</span></td>'
+    + '<td class="c-num">+' + (f.last_new || 0) + (f.last_changed ? ' / Δ' + f.last_changed : '') + '</td>'
     + '<td class="c-acts">'
-      + '<button class="btn tiny" onclick="Chase.syncFolder(' + f.id + ')">同步</button>'
+      + '<button class="btn tiny" onclick="Chase.syncSource(' + f.id + ')">同步</button>'
+      + '<button class="btn tiny" onclick="previewSrc(' + f.id + ')">预览</button>'
       + '<button class="btn tiny" onclick="openFolder(' + f.id + ')">编辑</button>'
-      + '<button class="btn tiny" onclick="Chase.toggleFolder(' + f.id + ',' + (f.enabled ? 0 : 1) + ')">' + (f.enabled ? '停用' : '启用') + '</button>'
+      + '<button class="btn tiny" onclick="Chase.toggleSource(' + f.id + ',' + (f.enabled ? 0 : 1) + ')">' + (f.enabled ? '停用' : '启用') + '</button>'
       + '<button class="btn tiny danger" onclick="delFolder(' + f.id + ')">删</button>'
     + '</td></tr>').join('')
-    : '<tr class="empty-row"><td colspan="8">还没有同步目录配置。</td></tr>';
+    : '<tr class="empty-row"><td colspan="9">还没有媒体来源配置。</td></tr>';
 });
+function onFolderTypeChange(){
+  const local = $('fmType').value === 'local';
+  $('fmRootLbl').textContent = local ? '本地目录（容器内绝对路径）' : 'Alist 目录';
+  $('fmRoot').placeholder = local ? '/sources/movies' : '/每日更新/电影';
+  $('fmEmby').placeholder = local ? '必填：/media/movies' : '留空默认等于目标路径';
+  $('fmLocalOpts').style.display = local ? '' : 'none';
+}
 function openFolder(id){
   fmId = id || null;
-  const f = id ? Chase.data.folders.find(x => x.id === id) : null;
-  $('fmTitle').textContent = f ? '编辑「' + (f.alist_path || '') + '」' : '新增同步目录';
-  $('fmAlist').value = f ? (f.alist_path || '') : '';
+  const f = id ? (Chase.data.folders || []).find(x => x.id === id) : null;
+  $('fmTitle').textContent = f ? '编辑「' + (f.name || f.source_root || '') + '」' : '新增媒体来源';
+  $('fmName').value = f ? (f.name || '') : '';
+  $('fmType').value = f ? (f.source_type || 'alist') : 'alist';
+  $('fmType').disabled = !!f;
+  $('fmRoot').value = f ? (f.source_root || '') : '';
   $('fmTarget').value = f ? (f.target_path || '') : '';
+  $('fmEmby').value = f ? (f.emby_path || '') : '';
   $('fmLib').value = f ? (f.library || '') : '';
   $('fmInterval').value = f ? (f.interval_min || 120) : 120;
   $('fmEnabled').checked = f ? !!f.enabled : true;
+  $('fmWriteNfo').checked = f ? (f.write_nfo === undefined ? true : !!f.write_nfo) : true;
+  $('fmFollow').checked = f ? !!f.follow_symlinks : false;
+  $('fmExt').value = f ? (f.include_ext || '') : '';
+  $('fmExclude').value = f ? (f.exclude_patterns || '') : '';
+  $('fmTestMsg').textContent = '';
+  onFolderTypeChange();
   openMask('folderMask');
+}
+function folderBody(){
+  const type = $('fmType').value;
+  return {
+    name: $('fmName').value.trim(), source_type: type, source_root: $('fmRoot').value.trim(),
+    target_mode: type === 'local' ? 'direct' : 'strm', target_path: $('fmTarget').value.trim(),
+    emby_path: $('fmEmby').value.trim(), library: $('fmLib').value.trim(),
+    interval_min: Number($('fmInterval').value || 120), enabled: $('fmEnabled').checked,
+    write_nfo: $('fmWriteNfo').checked, follow_symlinks: $('fmFollow').checked,
+    include_ext: $('fmExt').value.trim(), exclude_patterns: $('fmExclude').value.trim()
+  };
+}
+async function testFolderForm(){
+  $('fmTestMsg').textContent = '测试中…';
+  try {
+    const d = await Chase.testSource(folderBody());
+    $('fmTestMsg').textContent = Chase.testResultText(d);
+  } catch(e){ $('fmTestMsg').textContent = '测试失败: ' + e.message; Chase.toast(e.message, true); }
 }
 async function saveFolder(){
   try {
-    await Chase.saveFolder({alist_path: $('fmAlist').value.trim(), target_path: $('fmTarget').value.trim(),
-      library: $('fmLib').value.trim(), interval_min: Number($('fmInterval').value || 120),
-      enabled: $('fmEnabled').checked}, fmId);
+    await Chase.saveSource(folderBody(), fmId);
+    $('fmType').disabled = false;
     closeMask('folderMask');
   } catch(e){ Chase.toast(e.message, true); }
 }
+async function previewSrc(id){
+  try {
+    const d = await Chase.previewSource(id);
+    alert(Chase.previewText(d));
+  } catch(e){ Chase.toast('预览失败: ' + e.message, true); }
+}
 function delFolder(id){
-  if (!confirm('删除该同步目录配置？已生成的媒体文件会保留。')) return;
-  Chase.deleteFolder(id).catch(e => Chase.toast(e.message, true));
+  if (!confirm('删除该来源配置？不会删除任何媒体文件或原始视频。')) return;
+  Chase.deleteSource(id).catch(e => Chase.toast(e.message, true));
 }
 
 /* ---------- 03 检索 ---------- */
@@ -497,7 +836,7 @@ Chase.on('search', d => {
 });
 function prefill(btn){
   document.querySelector('.navitem[data-pane="shows"]').click();
-  $('addName').value = (btn.dataset.note || '').slice(0, 40);
+  $('addSearchKw').value = (btn.dataset.note || '').slice(0, 40);
   $('addUrl').value = btn.dataset.url || '';
   $('addPwd').value = btn.dataset.pwd || '';
   $('addName').focus();
@@ -510,6 +849,30 @@ Chase.on('logs', logs => {
     + '<span class="lvl ' + E(l.level || '') + '">' + E(l.level || '') + '</span>'
     + '<p>' + E(l.message || '') + '</p></div>').join('')
     || '<p class="health-note">还没有日志。</p>';
+});
+
+/* ---------- 05 任务中心 ---------- */
+const JOB_LABELS = {queued:'排队中', running:'执行中', succeeded:'已完成', failed:'失败', interrupted:'中断', cancelled:'已取消'};
+Chase.on('jobs', jobs => {
+  const counts = Chase.data.jobCounts || {};
+  const active = (counts.queued || 0) + (counts.running || 0);
+  $('taskSummary').textContent = (Chase.data.jobCenterEnabled ? '并发 ' + (Chase.data.maxWorkers || '—') : '任务中心未启用')
+    + ' · 运行 ' + (counts.running || 0) + ' · 排队 ' + (counts.queued || 0) + ' · 近期 ' + jobs.length;
+  $('taskRows').innerHTML = jobs.length ? jobs.map((job, i) => {
+    let progress = {};
+    try { progress = JSON.parse(job.progress || '{}'); } catch (e) {}
+    const ratio = Number(progress.current) >= 0 && Number(progress.total) > 0
+      ? ' · ' + Number(progress.current) + ' / ' + Number(progress.total) : '';
+    const actions = job.status === 'queued' || job.status === 'running'
+      ? '<button class="btn tiny danger" onclick="Chase.cancelJob(' + Number(job.id) + ').catch(e=>Chase.toast(e.message,true))">取消</button>'
+      : job.status === 'failed' || job.status === 'interrupted'
+        ? '<button class="btn tiny" onclick="Chase.retryJob(' + Number(job.id) + ').catch(e=>Chase.toast(e.message,true))">重试</button>' : '';
+    return '<tr><td class="c-n">' + String(i + 1).padStart(2, '0') + '</td>'
+      + '<td class="c-name">' + E(job.kind || '后台任务') + '<span class="small">' + E(job.message || job.error || '')
+      + (progress.stage ? ' · ' + E(progress.stage) : '') + '</span></td>'
+      + '<td class="c-meta">' + E(JOB_LABELS[job.status] || job.status || '未知') + E(ratio) + '</td>'
+      + '<td class="c-meta">' + E(job.created_at || '—') + '</td><td class="c-acts">' + actions + '</td></tr>';
+  }).join('') : '<tr class="empty-row"><td colspan="5">' + (Chase.data.jobCenterEnabled ? '暂无任务记录。' : '任务中心尚未启用。') + '</td></tr>';
 });
 
 /* ---------- 05 设置 / 体检 ---------- */
@@ -579,6 +942,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') document.querySelectorAll('.mask.open').forEach(m => closeMask(m.id));
 });
 
+Chase.bindMenuDismiss();
 Chase.start({foldersWhenVisible:true});
 </script>
 </body>

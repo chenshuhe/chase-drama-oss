@@ -13,7 +13,7 @@
   var listeners = {};
   var C = {
     data: {
-      shows: [], folders: [], logs: [], groups: [],
+      shows: [], folders: [], logs: [], groups: [], jobs: [], jobCounts: {},
       status: {}, health: null, search: null, auth: { enabled: false, logged_in: false }
     },
     PLAT: { quark: '夸克', aliyun: '阿里', '115': '115', baidu: '百度', unknown: '其它' }
@@ -91,11 +91,15 @@
       try { C.data.state = d.state || {}; } catch (e) {}
     },
     folders: async function () {
-      var d = await C.api('/api/folders');
-      C.data.folders = d.folders || [];
+      var d = await C.api('/api/sources');
+      C.data.sources = d.sources || [];
+      C.data.folders = C.data.sources;
+      C.data.source_conflicts = d.conflicts || [];
       C.data.folder_running = !!d.running;
-      C.emit('folders', C.data.folders);
+      C.emit('sources', C.data.sources);
+      C.emit('folders', C.data.sources);
     },
+    sources: async function () { return loaders.folders(); },
     logs: async function () {
       var d = await C.api('/api/logs');
       C.data.logs = d.logs || [];
@@ -110,6 +114,14 @@
       var d = await C.api('/api/health/last');
       C.data.health = d.report || null;
       C.emit('health', C.data.health);
+    },
+    jobs: async function () {
+      var d = await C.api('/api/jobs?limit=100');
+      C.data.jobs = d.jobs || [];
+      C.data.jobCounts = d.counts || {};
+      C.data.jobCenterEnabled = !!d.enabled;
+      C.data.maxWorkers = d.max_workers || C.data.status.max_workers || 0;
+      C.emit('jobs', C.data.jobs);
     },
     auth: async function () {
       try {
@@ -128,7 +140,7 @@
       catch (e) { C.toast('加载 ' + keys[i] + ' 失败: ' + e.message, true); }
     }
   };
-  C.all = function () { return C.refresh(['status', 'shows', 'folders', 'logs', 'settings', 'health', 'auth']); };
+  C.all = function () { return C.refresh(['status', 'shows', 'folders', 'logs', 'settings', 'health', 'jobs', 'auth']); };
 
   /* ---------------- 倒计时（供主题展示） ---------------- */
   function parseTS(s) {
@@ -181,12 +193,22 @@
     },
     delShow: async function (id) {
       await C.api('/api/shows/' + id, { method: 'DELETE' });
-      C.toast('已删除');
+      C.toast('已移除订阅配置，外部资源保持不变');
       await C.refresh(['shows', 'status']);
     },
     setInterval: async function (id, minutes) {
       await C.api('/api/shows/' + id + '/interval', C.json({ interval_min: Number(minutes) }));
       await C.refresh('shows');
+    },
+    editInterval: async function (id, cur) {
+      var v = prompt('自动同步间隔（分钟，1-1440）', cur);
+      if (v === null) return;
+      var n = parseInt(v, 10);
+      if (!n || n < 1 || n > 1440) { C.toast('请输入 1-1440 的整数', true); return; }
+      try {
+        await C.setInterval(id, n);
+        C.toast('已改为每 ' + n + ' 分钟同步');
+      } catch (e) { C.toast(e.message, true); }
     },
     renew: async function (id) {
       var d = await C.api('/api/shows/' + id + '/renew', { method: 'POST' });
@@ -203,45 +225,64 @@
       C.toast('已保存');
       await C.refresh(['shows', 'status']);
     },
-    sources: function (id) { return C.api('/api/shows/' + id + '/sources'); },
-    discoverSources: async function (id) {
+    showSources: function (id) { return C.api('/api/shows/' + id + '/sources'); },
+    discoverShowSources: async function (id) {
       var d = await C.api('/api/shows/' + id + '/sources/discover', { method: 'POST' });
       C.toast((d && d.msg) || (d && d.attached && d.attached.length ? '已补充 ' + d.attached.length + ' 个源' : '没有发现需要补充的季'));
       await C.refresh('shows');
       return d;
     },
-    deleteSource: async function (id, srcid) {
+    deleteShowSource: async function (id, srcid) {
       await C.api('/api/shows/' + id + '/sources/' + srcid, { method: 'DELETE' });
       await C.refresh('shows');
     },
 
-    /* ---------------- 动作：影视同步目录 ---------------- */
-    syncFolder: async function (id) {
-      await C.api('/api/folders/' + id + '/sync', { method: 'POST' });
-      C.toast('已开始同步');
+    /* ---------------- 动作：媒体来源管理 ---------------- */
+    syncSource: async function (id, forced) {
+      var d = await C.api('/api/sources/' + id + '/sync', C.json({ forced: !!forced }));
+      C.toast(d && d.dedup ? '该来源已有任务在进行中' : '已开始同步');
+      await C.refresh('folders');
+      return d;
     },
-    syncFolders: async function () {
-      await C.api('/api/folders/sync', { method: 'POST' });
-      C.toast('已开始同步全部目录');
-    },
-    toggleFolder: async function (id, enabled) {
-      await C.api('/api/folders/' + id + '/toggle', C.json({ enabled: !!enabled }));
+    syncSources: async function () {
+      await C.api('/api/sources/sync', { method: 'POST' });
+      C.toast('已开始同步全部来源');
       await C.refresh('folders');
     },
-    setFolderInterval: async function (id, minutes) {
-      await C.api('/api/folders/' + id + '/interval', C.json({ interval_min: Number(minutes) }));
+    toggleSource: async function (id, enabled) {
+      await C.api('/api/sources/' + id + '/toggle', C.json({ enabled: !!enabled }));
       await C.refresh('folders');
     },
-    saveFolder: async function (body, id) {
-      await C.api(id ? '/api/folders/' + id : '/api/folders/create', C.json(body));
+    setSourceInterval: async function (id, minutes) {
+      await C.api('/api/sources/' + id + '/interval', C.json({ interval_min: Number(minutes) }));
+      await C.refresh('folders');
+    },
+    saveSource: async function (body, id) {
+      await C.api(id ? '/api/sources/' + id : '/api/sources/create', C.json(body));
       C.toast(id ? '已保存' : '已新增');
       await C.refresh('folders');
     },
-    deleteFolder: async function (id) {
-      await C.api('/api/folders/' + id + '/delete', { method: 'POST' });
-      C.toast('已删除');
+    deleteSource: async function (id) {
+      await C.api('/api/sources/' + id + '/delete', { method: 'POST' });
+      C.toast('已删除来源配置（媒体文件保留）');
       await C.refresh('folders');
     },
+    testSource: async function (idOrBody, body) {
+      if (typeof idOrBody === 'number' || typeof idOrBody === 'string') {
+        return await C.api('/api/sources/' + idOrBody + '/test', C.json(body || {}));
+      }
+      return await C.api('/api/sources/test', C.json({ source: idOrBody || {} }));
+    },
+    previewSource: async function (id) {
+      return await C.api('/api/sources/' + id + '/preview', { method: 'POST' });
+    },
+    /* 旧动作名兼容 */
+    syncFolder: function (id) { return C.syncSource(id); },
+    syncFolders: function () { return C.syncSources(); },
+    toggleFolder: function (id, enabled) { return C.toggleSource(id, enabled); },
+    setFolderInterval: function (id, m) { return C.setSourceInterval(id, m); },
+    saveFolder: function (body, id) { return C.saveSource(body, id); },
+    deleteFolder: function (id) { return C.deleteSource(id); },
 
     /* ---------------- 动作：搜索 ---------------- */
     search: async function (kw, types) {
@@ -275,9 +316,50 @@
       await C.api('/api/health/check', { method: 'POST' });
       C.toast('体检已开始，检查 + 自动修复可能需要几分钟…');
     },
+    cancelJob: async function (id) {
+      await C.api('/api/jobs/' + encodeURIComponent(id) + '/cancel', C.json({}));
+      C.toast('已请求取消任务');
+      await C.refresh('jobs');
+    },
+    retryJob: async function (id) {
+      await C.api('/api/jobs/' + encodeURIComponent(id) + '/retry', C.json({}));
+      C.toast('已重新排队');
+      await C.refresh('jobs');
+    },
     logout: function () { location.href = '/logout'; }
   };
   Object.keys(acts).forEach(function (k) { C[k] = acts[k]; });
+
+  /* ---------------- 媒体来源文案（三套主题共用） ---------------- */
+  C.sourceTypeLabel = function (t) { return t === 'local' ? '本地目录' : 'Alist'; };
+  C.testResultText = function (d) {
+    if (!d) return '测试失败';
+    var lines = [(d.ok ? '✓ ' : '✗ ') + (d.msg || '')];
+    if (d.source_type === 'local') {
+      lines.push('目录存在: ' + (d.exists ? '是' : '否') + '，可读: ' + (d.readable ? '是' : '否')
+        + '，可写: ' + (d.writable ? '是' : '否'));
+      lines.push('视频文件: ' + (d.video_count || 0) + ' 个，失败目录: ' + ((d.failed_dirs || []).length) + ' 个');
+    }
+    if (d.emby) lines.push('Emby: ' + (d.emby.ok ? '✓ ' : '✗ ') + (d.emby.msg || ''));
+    return lines.join('\n');
+  };
+  C.previewText = function (d) {
+    if (!d || !d.ok) return (d && d.msg) || '预览失败';
+    var sc = d.scan || {};
+    var lines = [
+      '预扫描 / 试运行（不会写入、覆盖、删除任何文件，也不更新快照）',
+      '来源: ' + d.source.name + '（' + C.sourceTypeLabel(d.source.source_type) + '）',
+      '扫描: 目录 ' + (sc.scanned_dirs || 0) + ' 个 / 文件 ' + d.total + ' 个 / 完整=' + (d.complete ? '是' : '否'),
+      '增量: 新增 ' + d.new + ' / 变更 ' + d.changed + ' / 缺失 ' + d.missing,
+      '解析条目: ' + d.entries + '，无法识别集数: ' + (d.unresolved || 0) + '，同来源重复: ' + (d.duplicates || 0),
+      '可能未匹配: ' + (d.unmatched_count || 0) + ((d.unmatched && d.unmatched.length) ? '（' + d.unmatched.slice(0, 5).join('、') + '）' : ''),
+      '将生成: ' + (d.will_generate_strm || 0) + ' 个 STRM / ' + (d.will_generate_nfo || 0) + ' 个 NFO',
+      '不会复制、移动、重命名或删除任何原始视频；不会自动删除其他来源的文件'
+    ];
+    if (sc.failed_dirs && sc.failed_dirs.length) lines.push('失败目录: ' + sc.failed_dirs.slice(0, 3).join('; '));
+    if (sc.errors && sc.errors.length) lines.push('扫描错误: ' + sc.errors.slice(0, 3).join('; '));
+    return lines.join('\n');
+  };
 
   /* ---------------- 设置字段读写（两套主题共用逻辑，UI 自行绘制） ---------------- */
   C.fieldValue = function (f) {
@@ -321,15 +403,64 @@
     box.appendChild(row);
   };
 
+  /* ---------------- 下拉菜单：点击外部 / ESC 收起 ---------------- */
+  C.positionMenu = function (d) {
+    if (!d || !d.open) return;
+    var sum = d.querySelector('summary'), menu = d.querySelector('.menu');
+    if (!sum || !menu) return;
+    var r = sum.getBoundingClientRect();
+    menu.style.position = 'fixed';
+    menu.style.top = (r.bottom + 6) + 'px';
+    menu.style.right = Math.max(8, window.innerWidth - r.right) + 'px';
+    menu.style.left = 'auto';
+  };
+  C.bindMenuDismiss = function () {
+    document.addEventListener('click', function (e) {
+      document.querySelectorAll('details.more[open]').forEach(function (d) {
+        if (!d.contains(e.target)) d.removeAttribute('open');
+      });
+      var btn = e.target.closest && e.target.closest('.menu button');
+      if (btn) {
+        var d2 = btn.closest('details.more');
+        if (d2) d2.removeAttribute('open');
+      }
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') {
+        document.querySelectorAll('details.more[open]').forEach(function (d) { d.removeAttribute('open'); });
+      }
+    });
+    document.addEventListener('toggle', function (e) {
+      var d = e.target;
+      if (d && d.matches && d.matches('details.more') && d.open) {
+        document.querySelectorAll('details.more[open]').forEach(function (x) {
+          if (x !== d) x.removeAttribute('open');
+        });
+        C.positionMenu(d);
+      }
+    }, true);
+    window.addEventListener('resize', function () {
+      document.querySelectorAll('details.more[open]').forEach(function (d) { C.positionMenu(d); });
+    });
+    window.addEventListener('scroll', function () {
+      document.querySelectorAll('details.more[open]').forEach(function (d) { d.removeAttribute('open'); });
+    }, true);
+  };
+
   /* ---------------- 定时刷新 ---------------- */
   C.start = function (opts) {
     opts = opts || {};
-    C.refresh(['status', 'shows', 'auth']);
+    C.refresh(['status', 'shows', 'jobs', 'auth']);
     setInterval(function () { C.emit('tick', C.data); }, 1000);
     setInterval(function () {
+      if (document.visibilityState === 'hidden') return;
+      C.refresh('jobs');
+    }, 5000);
+    setInterval(function () {
+      if (document.querySelector('#showRows details.more[open]')) return;
       C.refresh(['shows', 'status']);
       if (opts.foldersWhenVisible) {
-        var el = C.$('tab-folders');
+        var el = C.$('tab-folders') || C.$('pane-folders');
         if (el && el.style.display !== 'none') C.refresh('folders');
       }
     }, 10000);

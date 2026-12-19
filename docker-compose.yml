@@ -7,14 +7,33 @@ services:
     ports:
       - "5152:5152"
     env_file: .env
+    environment:
+      # 可选：本地来源根目录白名单（容器内路径，逗号/分号分隔）；留空允许任意已挂载目录
+      # LOCAL_SOURCE_ROOTS: /sources,/mnt/media
+      TZ: Asia/Shanghai
     volumes:
       - ./data:/data
       # --- 本地直写模式（WRITE_MODE=local）---
       # 把媒体根目录挂进来，容器内路径需与「设置 → 媒体路径」里的 LIBRARY_ROOT 一致：
       # - /data/media:/volume_img/xiaoya
+      # --- 本地目录来源（来源类型 local / direct 模式）---
+      # 本地来源需要可读写挂载才能原地写 sidecar NFO；Emby 侧只需只读挂载。
+      # 两边容器内路径可以不同，在「媒体来源」里分别填「来源路径」与「Emby 路径」即可：
+      # - /mnt/nas/media/movies:/sources/movies
+      # - /mnt/nas/media/tv:/sources/tv
       # --- Docker 写模式（WRITE_MODE=docker）---
-      # 通过 Docker API 在 Emby 容器内写文件，需挂载 docker.sock：
+      # 通过 Docker API 在 Emby 容器内写文件，需挂载 docker.sock（高危，仅可信环境）：
       # - /var/run/docker.sock:/var/run/docker.sock
+
+  # ------------------------------------------------------------------
+  # Emby 挂载参考（若 Emby 已单独部署，请确保它也能看到同一份本地媒体目录）：
+  # emby:
+  #   image: emby/embyserver:latest
+  #   volumes:
+  #     - /mnt/nas/media/movies:/media/movies:ro
+  #     - /mnt/nas/media/tv:/media/tv:ro
+  # 然后在「媒体来源」里把本地来源的 Emby 路径分别填成 /media/movies、/media/tv。
+  # ------------------------------------------------------------------
 
   # ------------------------------------------------------------------
   # 可选：网盘搜索（PanSou）。只做 strm 同步的话不需要它。
